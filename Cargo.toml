@@ -46,16 +46,16 @@ unsafe_code = "forbid"
 # Every external dependency lives here so two crates cannot drift onto different versions of the
 # same one. Members add features on top; they never restate a version.
 [workspace.dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 base64 = "0.23.1"
-clap = { version = "4.6.7", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 convert_case = "0.12.0"
 crossterm = "0.29.0"
 derive_builder = "0.20.2"
 futures-util = "0.3.34"
 getset = "0.1.7"
 itertools = "0.15.0"
-mlua = { version = "0.12.2", features = ["anyhow", "lua54", "vendored"] }
+mlua = { version = "0.12.3", features = ["anyhow", "lua54", "vendored"] }
 parking_lot = "0.13"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
@@ -77,11 +77,11 @@ rustls = { version = "0.23", default-features = false, features = [
     "std",
     "tls12",
 ] }
-rustls-pki-types = { version = "1.15", default-features = false, features = ["alloc"] }
+rustls-pki-types = { version = "1.16", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_path_to_error = "0.1.20"
-syn = "3.0.9"
+syn = "3.0.10"
 # Already pulled in transitively by rustls's "ring" feature above; named directly so
 # ferrowl-ocpp can do a constant-time Basic Auth credential comparison (NF-R-032) without
 # pinning its own, possibly-divergent, copy.
@@ -94,10 +94,10 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = [
     "handshake",
     "rustls-tls-webpki-roots",
 ] }
-toml = "1.1.8"
+toml = "1.2.3"
 uuid = { version = "1", features = ["v4"] }
 validator = "0.21.0"
-webpki-roots = "1.0.10"
+webpki-roots = "1.0.12"
 
 # Speed up repeated release builds during development.
 [profile.release]
