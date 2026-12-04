@@ -66,8 +66,8 @@ ratatui = { version = "0.30.2", features = [
 rcgen = "0.14.10"
 # Pinned by rev, not branch: `cargo update` must not silently move us to whatever the fork's
 # `main` points at. Bump the rev deliberately when pulling in upstream changes.
-rust-modbus = { git = "https://github.com/TumbleOwlee/rust-modbus", rev = "0e6ce4e362d109001ca68156c440ad16bc8389fe", default-features = false }
-rust-ocpp = { git = "https://github.com/TumbleOwlee/rust-ocpp", rev = "1bf85727b28289da991d3f022189a4cee7886e47", default-features = false }
+rust-modbus = { git = "https://github.com/TumbleOwlee/rust-modbus", rev = "786a076145415555b4063a5fb78d67a6ef1ea6be", default-features = false }
+rust-ocpp = { git = "https://github.com/TumbleOwlee/rust-ocpp", rev = "c822cb9c020e19909133b9f1e32e98b5f13122a2", default-features = false }
 # Already pulled in transitively by rustls's "ring" feature below; named directly so
 # ferrowl-modbus can hash a rejected TLS peer certificate (MB-R-111) without pinning its
 # own, possibly-divergent, copy.
