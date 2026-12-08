@@ -532,7 +532,7 @@ mod tests {
             "the descriptor-looking path fails to load, so its tab is skipped"
         );
 
-        let real_device = concat!(env!("CARGO_MANIFEST_DIR"), "/../configs/evse.toml");
+        let real_device = concat!(env!("CARGO_MANIFEST_DIR"), "/../../configs/evse.toml");
         let tabs = build_tabs(&device_args(vec![real_device.to_string()]))
             .await
             .unwrap();

@@ -12,7 +12,7 @@ fn bin() -> Command {
 }
 
 fn evse_device() -> &'static str {
-    concat!(env!("CARGO_MANIFEST_DIR"), "/../configs/evse.toml")
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../configs/evse.toml")
 }
 
 /// Bit 2 (value 2) of `/proc/<pid>/status`'s `SigCgt:` mask is SIGINT; its presence means the

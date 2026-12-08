@@ -1,21 +1,6 @@
 [workspace]
 resolver = "3"
-members = [
-    "ferrowl-lua",
-    "ferrowl-store",
-    "ferrowl-syntax",
-    "ferrowl-codec",
-    "ferrowl-ring",
-    "ferrowl-modbus",
-    "ferrowl-ocpp",
-    "ferrowl-util",
-    "ferrowl-ui",
-    "ferrowl",
-    "ferrowl-ui-derive",
-    "ferrowl-lua-derive",
-    "ferrowl-templates",
-    "ferrowl-test-support",
-]
+members = ["crates/*"]
 
 # All 14 crates are versioned in lockstep — bump this, not the members.
 [workspace.package]
