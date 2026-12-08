@@ -1268,7 +1268,7 @@ mod tests {
     /// CS-R-073 — the shipped `configs/session.toml` resolves both instances' `device` to files
     /// that actually exist, from any process working directory.
     fn ut_shipped_configs_session_resolves_to_existing_device_files() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../configs/session.toml");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../configs/session.toml");
         let args = CliArgs {
             command: None,
             modules: vec![],

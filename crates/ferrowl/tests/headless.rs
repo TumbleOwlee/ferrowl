@@ -13,7 +13,7 @@ fn bin() -> Command {
 #[test]
 /// CL-R-032 — a headless run reaching its --duration deadline exits 0.
 fn it_runs_a_modbus_server_and_exits_clean() {
-    let device = concat!(env!("CARGO_MANIFEST_DIR"), "/../configs/evse.toml");
+    let device = concat!(env!("CARGO_MANIFEST_DIR"), "/../../configs/evse.toml");
     let module = format!(
         "name=it-headless-1,device={device},transport=tcp,ip=127.0.0.1,port=15920,role=server"
     );
@@ -109,7 +109,7 @@ port = 0
 /// config fails to load) still stops every already-started module and reports it on stderr,
 /// the same as the other setup-failure arms.
 fn it_setup_failure_reports_teardown_on_stderr() {
-    let device = concat!(env!("CARGO_MANIFEST_DIR"), "/../configs/evse.toml");
+    let device = concat!(env!("CARGO_MANIFEST_DIR"), "/../../configs/evse.toml");
     let port = reserve_tcp_port().release();
     let good = format!(
         "name=it-teardown-3,device={device},transport=tcp,ip=127.0.0.1,port={port},role=server"
@@ -138,7 +138,7 @@ fn it_setup_failure_reports_teardown_on_stderr() {
 /// module in start order, after that module's stop completes; the lines never reach stdout
 /// nor the mirrored `--log-file`.
 fn it_headless_reports_module_teardown_on_stderr() {
-    let device = concat!(env!("CARGO_MANIFEST_DIR"), "/../configs/evse.toml");
+    let device = concat!(env!("CARGO_MANIFEST_DIR"), "/../../configs/evse.toml");
     let port1 = reserve_tcp_port().release();
     let port2 = reserve_tcp_port().release();
     let module1 = format!(
