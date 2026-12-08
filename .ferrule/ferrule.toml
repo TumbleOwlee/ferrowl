@@ -1,4 +1,4 @@
-version = "0.1.5"
+version = "0.1.6"
 hosts = ["claude"]
 stack = "rust"
 main_branch = "main"

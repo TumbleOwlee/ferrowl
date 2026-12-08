@@ -77,6 +77,22 @@
       "Edit(**/.claude/settings.local.json)",
       "Edit(**/.claude/agents/fe-*.md)",
       "Edit(**/.claude/skills/fe-*/SKILL.md)"
+    ],
+    "allow": [
+      "Bash(ferrule stage commit)",
+      "Bash(ferrule stage commit :*)",
+      "Bash(ferrule pr push)",
+      "Bash(ferrule pr push :*)",
+      "Bash(ferrule issue post)",
+      "Bash(ferrule issue post :*)",
+      "Bash(ferrule pr open)",
+      "Bash(ferrule pr open :*)",
+      "Bash(ferrule pr publish)",
+      "Bash(ferrule pr publish :*)",
+      "Bash(ferrule board move)",
+      "Bash(ferrule board move :*)",
+      "Bash(ferrule pr feedback reply)",
+      "Bash(ferrule pr feedback reply :*)"
     ]
   }
 }
