@@ -48,7 +48,7 @@ ratatui = { version = "0.30.2", features = [
     "all-widgets",
     "unstable-widget-ref",
 ] }
-rcgen = "0.14.10"
+rcgen = "0.14.12"
 # Pinned by rev, not branch: `cargo update` must not silently move us to whatever the fork's
 # `main` points at. Bump the rev deliberately when pulling in upstream changes.
 rust-modbus = { git = "https://github.com/TumbleOwlee/rust-modbus", rev = "786a076145415555b4063a5fb78d67a6ef1ea6be", default-features = false }
@@ -63,8 +63,8 @@ rustls = { version = "0.23", default-features = false, features = [
     "tls12",
 ] }
 rustls-pki-types = { version = "1.16", default-features = false, features = ["alloc"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 serde_path_to_error = "0.1.20"
 syn = "3.0.10"
 # Already pulled in transitively by rustls's "ring" feature above; named directly so
