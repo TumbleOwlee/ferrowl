@@ -52,7 +52,7 @@ rcgen = "0.14.12"
 # Pinned by rev, not branch: `cargo update` must not silently move us to whatever the fork's
 # `main` points at. Bump the rev deliberately when pulling in upstream changes.
 rust-modbus = { git = "https://github.com/TumbleOwlee/rust-modbus", rev = "786a076145415555b4063a5fb78d67a6ef1ea6be", default-features = false }
-rust-ocpp = { git = "https://github.com/TumbleOwlee/rust-ocpp", rev = "c822cb9c020e19909133b9f1e32e98b5f13122a2", default-features = false }
+rust-ocpp = { git = "https://github.com/TumbleOwlee/rust-ocpp", rev = "2a63fbffaaa17bc20841954cccba29e5774149a7", default-features = false }
 # Already pulled in transitively by rustls's "ring" feature below; named directly so
 # ferrowl-modbus can hash a rejected TLS peer certificate (MB-R-111) without pinning its
 # own, possibly-divergent, copy.
