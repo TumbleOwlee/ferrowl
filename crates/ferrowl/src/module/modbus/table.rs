@@ -61,8 +61,8 @@ pub fn cmp_table_entry<V: TableEntry<N>, const N: usize>(
 ) -> std::cmp::Ordering {
     let va = a.values();
     let vb = b.values();
-    let sa = va.get(column).map(String::as_str).unwrap_or_default();
-    let sb = vb.get(column).map(String::as_str).unwrap_or_default();
+    let sa = va.get(column).map_or_default(String::as_str);
+    let sb = vb.get(column).map_or_default(String::as_str);
     let ord = match (sa.parse::<f64>(), sb.parse::<f64>()) {
         (Ok(na), Ok(nb)) => na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal),
         _ => sa.to_lowercase().cmp(&sb.to_lowercase()),

@@ -183,6 +183,9 @@ pub(crate) fn build_connector(
         } => (verification, Some(identity)),
     };
 
+    // rustls deprecates the implicit provider because the ring backend lacks post-quantum groups.
+    // Lifts when the workspace switches to a rustls backend with a non-deprecated provider.
+    #[allow(deprecated)]
     let builder = rustls::ClientConfig::builder();
     let builder = match verification {
         CertVerification::Skip {} => builder
@@ -436,6 +439,9 @@ pub(crate) fn build_server_config(
     };
     let (certs, key, used_fallback) = resolve_server_identity(identity, host, cache)?;
 
+    // rustls deprecates the implicit provider because the ring backend lacks post-quantum groups.
+    // Lifts when the workspace switches to a rustls backend with a non-deprecated provider.
+    #[allow(deprecated)]
     let builder = rustls::ServerConfig::builder();
     let builder = match verification {
         None => builder.with_no_client_auth(),
@@ -446,6 +452,7 @@ pub(crate) fn build_server_config(
                     roots.add(cert).map_err(TlsError::Rustls)?;
                 }
             }
+            #[allow(deprecated)] // same condition as the `ServerConfig::builder` allow above
             let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
                 .build()
                 .map_err(|e| TlsError::ClientVerifier(e.to_string()))?;

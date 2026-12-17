@@ -91,7 +91,7 @@ impl TemplateBrowser {
 
     /// Load the selected template's code into the (read-only) preview.
     fn sync_preview(&mut self) {
-        let code = self.selected().map(|t| t.code).unwrap_or_default();
+        let code = self.selected().map_or_default(|t| t.code);
         self.preview.state.set_content(code);
     }
 

@@ -641,8 +641,7 @@ fn build_descriptor_tls(
                 }
                 Ok(ferrowl_util::tls::CertVerification::RootStore {
                     extra_ca_files: get("tls.verification.extra_ca_files")
-                        .map(split_list)
-                        .unwrap_or_default(),
+                        .map_or_default(split_list),
                 })
             }
             Some("skip") => {
@@ -664,9 +663,7 @@ fn build_descriptor_tls(
                         .to_string());
                 }
                 Ok(ferrowl_util::tls::CertVerification::CaFiles {
-                    ca_files: get("tls.verification.ca_files")
-                        .map(split_list)
-                        .unwrap_or_default(),
+                    ca_files: get("tls.verification.ca_files").map_or_default(split_list),
                 })
             }
             Some(other) => Err(format!(

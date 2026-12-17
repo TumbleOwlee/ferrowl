@@ -47,16 +47,13 @@ where
 
         // Keep the right-hand panes in sync with the current selection.
         self.sync_actions();
-        let rows: Vec<MsgRow> = self
-            .selected()
-            .map(|i| {
-                self.entries[i]
-                    .rows_for_state()
-                    .iter()
-                    .map(msg_row)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let rows: Vec<MsgRow> = self.selected().map_or_default(|i| {
+            self.entries[i]
+                .rows_for_state()
+                .iter()
+                .map(msg_row)
+                .collect()
+        });
         let at_bottom = msg_log_at_bottom(&self.msg_table.state);
         self.msg_table.state.set_values(rows);
         // Tail the log to the newest message so incoming traffic shows instantly, but never while

@@ -433,9 +433,7 @@ impl CodeInputFieldState {
             let first: Vec<char> = self.lines[start.0].chars().collect();
             let from = start.1.min(first.len());
             parts.push(first[from..].iter().collect::<String>());
-            for l in start.0 + 1..end.0 {
-                parts.push(self.lines[l].clone());
-            }
+            parts.extend(self.lines[start.0 + 1..end.0].iter().cloned());
             let last: Vec<char> = self.lines[end.0].chars().collect();
             let to = (end.1 + 1).min(last.len());
             parts.push(last[..to].iter().collect::<String>());

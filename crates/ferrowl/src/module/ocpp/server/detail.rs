@@ -346,8 +346,7 @@ impl DetailOverlay {
             .config
             .iter()
             .find(|(k, _, _)| *k == key)
-            .map(|(_, v, _)| v.clone())
-            .unwrap_or_default();
+            .map_or_default(|(_, v, _)| v.clone());
         let mut field = value_input(&key);
         field.state.set_input(current.clone());
         field.state.set_cursor(current.chars().count());

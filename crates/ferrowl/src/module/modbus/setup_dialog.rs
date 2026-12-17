@@ -682,11 +682,7 @@ impl SetupDialog {
                 }
             }
             if level != TlsLevel::Off {
-                let base = self
-                    .tls
-                    .base()
-                    .map(std::path::Path::to_path_buf)
-                    .unwrap_or_default();
+                let base = self.tls.base().map_or_default(std::path::Path::to_path_buf);
                 validate_tls(&cfg, role, level, &|p| {
                     std::path::PathBuf::from(ferrowl_util::path::resolve_against(&base, p)).exists()
                 })?;

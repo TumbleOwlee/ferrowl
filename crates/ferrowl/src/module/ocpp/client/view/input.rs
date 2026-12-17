@@ -471,8 +471,7 @@ impl<V: ClientVersion> ClientView<V> {
         let selected = self.msg_table.state.table_state().selected();
         let content = selected
             .and_then(|i| self.visible_messages.get(i))
-            .map(|m| serde_json::to_string_pretty(&m.payload).unwrap_or_default())
-            .unwrap_or_default();
+            .map_or_default(|m| serde_json::to_string_pretty(&m.payload).unwrap_or_default());
         if content != self.code_content {
             self.code.state.set_content(&content);
             self.code_content = content;

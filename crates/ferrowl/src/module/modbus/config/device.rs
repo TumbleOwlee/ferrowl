@@ -148,7 +148,7 @@ impl ReadRanges {
             Kind::Coil => &self.coils,
             Kind::DiscreteInput => &self.discrete,
         };
-        spec.as_deref().map(parse_ranges).unwrap_or_default()
+        spec.as_deref().map_or_default(parse_ranges)
     }
 }
 

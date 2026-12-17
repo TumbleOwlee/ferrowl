@@ -347,8 +347,7 @@ impl ActionDialog {
             .state
             .values()
             .get(i)
-            .map(|r| r.value.clone())
-            .unwrap_or_default();
+            .map_or_default(|r| r.value.clone());
         self.editor = Some(match kind {
             PropKind::Bool => choice_editor(&["true", "false"], &current),
             PropKind::Enum(variants) => choice_editor(variants, &current),

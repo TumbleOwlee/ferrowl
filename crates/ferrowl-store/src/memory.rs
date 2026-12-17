@@ -131,10 +131,9 @@ where
 
             for t in &targets {
                 let Some(rg) = r.intersect(t) else { continue };
-                for i in (rg.start - start)..(rg.end - start) {
+                for cell in &mut merged.buffer[(rg.start - start)..(rg.end - start)] {
                     // Same register type: a Read+Write (in either order) widens to ReadWrite;
                     // matching access is a no-op. Any other combination is incompatible.
-                    let cell = &mut merged.buffer[i];
                     if cell.kind.ty != kind.ty {
                         // `self.slices` still holds the pre-call map: safe to bail here.
                         return false;

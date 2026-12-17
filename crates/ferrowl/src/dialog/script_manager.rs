@@ -69,8 +69,7 @@ impl<T> ScriptManagerRef<'_, T> {
     pub fn sync_code_from_selection(&mut self) {
         let content = self
             .selected()
-            .map(|i| self.scripts[i].code.clone())
-            .unwrap_or_default();
+            .map_or_default(|i| self.scripts[i].code.clone());
         self.code.state.set_content(&content);
         self.code.state.set_disabled(self.selected().is_none());
     }
