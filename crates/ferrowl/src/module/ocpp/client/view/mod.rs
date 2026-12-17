@@ -284,6 +284,7 @@ pub enum EditField {
     Soc,
     Temperature,
     Status,
+    ChargingState,
     Rfid,
     // CS-level
     Model,
@@ -331,6 +332,7 @@ impl EditField {
             EditField::Soc => "State of Charge",
             EditField::Temperature => "Temperature",
             EditField::Status => "Status",
+            EditField::ChargingState => "Charging State",
             EditField::Rfid => "RFID",
             EditField::Model => "Model",
             EditField::Vendor => "Vendor",
@@ -1353,6 +1355,85 @@ mod tests {
         };
         assert!(msg.contains("Saved device config"), "unexpected: {msg}");
         assert!(path.exists());
+    }
+
+    #[test]
+    /// OC-R-198, OC-R-200, OC-R-201 — the operator sets the charging state through the edit dialog. It changes neither status nor metering and queues no send.
+    fn ut_operator_sets_charging_state_without_sending() {
+        use ferrowl_ui::widgets::GetValue;
+        let mut v = client_view::<V2_0_1>(OcppVersion::V2_0_1);
+        let before = with_state(&v.state, |s| {
+            let c = s.connector(1).expect("connector 1");
+            (c.status.clone(), c.voltage, c.power, c.soc, c.total_energy)
+        });
+        let kind = with_state(&v.state, |s| {
+            V2_0_1::edit_kind(s, Scope::evse(1, None), false, EditField::ChargingState)
+                .expect("charging state is editable")
+        });
+        v.overlay = ClientOverlay::Edit(Box::new(EditOverlay {
+            field: EditField::ChargingState,
+            scope: Scope::evse(1, None),
+            kind,
+        }));
+        for _ in 0..5 {
+            let ClientOverlay::Edit(e) = &v.overlay else {
+                panic!("edit overlay open");
+            };
+            let EditKind::Choice(sel) = &e.kind else {
+                panic!("choice kind");
+            };
+            if sel.state.get_value() == "SuspendedEV" {
+                break;
+            }
+            ModuleView::handle_events(&mut v, KeyModifiers::NONE, KeyCode::Up);
+        }
+        ModuleView::handle_events(&mut v, KeyModifiers::NONE, KeyCode::Enter);
+        assert!(!v.overlay.is_active(), "Enter closes the edit overlay");
+        with_state(&v.state, |s| {
+            let c = s.connector(1).expect("connector 1");
+            assert_eq!(
+                c.charging_state,
+                crate::module::ocpp::client::v2_0_1::state::ChargingState::SuspendedEV
+            );
+            assert_eq!(
+                before,
+                (c.status.clone(), c.voltage, c.power, c.soc, c.total_energy)
+            );
+        });
+        assert!(v.deferred.send.is_none(), "no message is queued");
+    }
+
+    #[tokio::test]
+    /// OC-R-202 — `:wd` never stores a 2.x connector's charging state, a reloaded view starts at `Idle`.
+    async fn ut_write_device_omits_charging_state() {
+        use crate::convert::{Converter, FileType};
+        use crate::module::view::CommandResult;
+        use ferrowl_lua::module::ValueType;
+
+        let mut v = client_view::<V2_0_1>(OcppVersion::V2_0_1);
+        with_state_mut(&v.state, |s| {
+            s.conn_set(1, "Charging State", ValueType::String("Charging".into()));
+        });
+
+        let dir = reserve_temp_dir("ferrowl_ocpp_client_view");
+        let path = dir.join("device.toml");
+        let p = path.to_str().expect("temp path is valid UTF-8").to_string();
+        let CommandResult::Handled(Some(_)) = v.handle_command_impl(&format!("wd {p}")).await
+        else {
+            panic!(":wd must be handled with a message");
+        };
+
+        let text = std::fs::read_to_string(&path).expect("read written device config");
+        assert!(!text.contains("Charging State") && !text.contains("charging_state"));
+        let device: OcppDeviceConfig =
+            Converter::load(&p, FileType::Toml).expect("reload saved device config");
+        let reloaded = ClientView::<V2_0_1>::new(v.spec.clone(), p.clone(), device);
+        with_state(&reloaded.state, |s| {
+            assert!(matches!(
+                s.conn_get(1, "Charging State"),
+                Some(ValueType::String(v)) if v == "Idle"
+            ));
+        });
     }
 
     #[tokio::test]

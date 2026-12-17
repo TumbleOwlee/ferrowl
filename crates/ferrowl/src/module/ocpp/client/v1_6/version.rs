@@ -77,19 +77,16 @@ impl ClientState for CsState {
             .collect()
     }
     fn conn_state_rows(&self, idx: usize) -> Vec<NvRowData> {
-        self.connectors
-            .get(idx)
-            .map(|c| {
-                c.rows()
-                    .into_iter()
-                    .map(|r| NvRowData {
-                        name: r.name,
-                        unit: r.unit,
-                        value: r.value,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.connectors.get(idx).map_or_default(|c| {
+            c.rows()
+                .into_iter()
+                .map(|r| NvRowData {
+                    name: r.name,
+                    unit: r.unit,
+                    value: r.value,
+                })
+                .collect()
+        })
     }
     fn config(&self) -> &[ConfigKey] {
         &self.config
@@ -232,8 +229,8 @@ impl ClientVersion for V1_6 {
             EditField::Imsi => EditKind::Text(text_input(&s.imsi)),
             EditField::MeterSerialNumber => EditKind::Text(text_input(&s.meter_serial_number)),
             EditField::MeterType => EditKind::Text(text_input(&s.meter_type)),
-            // 1.6 has no EVSE id field; the row map never produces it.
-            EditField::EvseId => return None,
+            // 1.6 has no EVSE id or charging state field; the row map never produces them.
+            EditField::EvseId | EditField::ChargingState => return None,
         })
     }
 
@@ -297,7 +294,7 @@ impl ClientVersion for V1_6 {
             .and_then(|id| s.connector(id))
             .or_else(|| s.connectors.first());
         let cid = conn.map_or(1, |c| c.connector_id);
-        let rfid = conn.map(|c| c.rfid.clone()).unwrap_or_default();
+        let rfid = conn.map_or_default(|c| c.rfid.clone());
         match name {
             "Authorize" => serde_json::json!({ "idTag": rfid }),
             "BootNotification" => {
@@ -342,7 +339,7 @@ impl ClientVersion for V1_6 {
             "StatusNotification" => serde_json::json!({
                 "connectorId": cid,
                 "errorCode": "NoError",
-                "status": conn.map(|c| c.status.clone()).unwrap_or_default(),
+                "status": conn.map_or_default(|c| c.status.clone()),
             }),
             _ => serde_json::json!({}),
         }
@@ -567,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-070 — a StartTransaction response records the transaction id and enters a charging state.
+    /// OC-R-070 — a StartTransaction response records the transaction id and enters the in-use status.
     fn ut_apply_post_send_start_transaction() {
         let mut s = state_with(&[1]);
         <V1_6 as ClientVersion>::apply_post_send(

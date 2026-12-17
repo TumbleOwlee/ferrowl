@@ -17,7 +17,7 @@
 
 use crate::module::ocpp::client::backend::{boot_interval, rfc3339_now};
 use crate::module::ocpp::client::config::ConfigKey;
-use crate::module::ocpp::client::v2_0_1::state::CsState;
+use crate::module::ocpp::client::v2_0_1::state::{ChargingState, CsState};
 use crate::module::ocpp::client::view::{
     ClientState, EditField, EditKind, EditOverlay, NvRowData, PHASE_CHOICES, ResolvedEdit, choice,
     number, parse_id, text_input,
@@ -107,19 +107,16 @@ impl ClientState for CsState {
             .collect()
     }
     fn conn_state_rows(&self, idx: usize) -> Vec<NvRowData> {
-        self.connectors
-            .get(idx)
-            .map(|c| {
-                c.rows()
-                    .into_iter()
-                    .map(|r| NvRowData {
-                        name: r.name,
-                        unit: r.unit,
-                        value: r.value,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.connectors.get(idx).map_or_default(|c| {
+            c.rows()
+                .into_iter()
+                .map(|r| NvRowData {
+                    name: r.name,
+                    unit: r.unit,
+                    value: r.value,
+                })
+                .collect()
+        })
     }
     fn config(&self) -> &[ConfigKey] {
         &self.config
@@ -140,6 +137,14 @@ const STATUS_CHOICES: [&str; 5] = [
     "Reserved",
     "Unavailable",
     "Faulted",
+];
+
+const CHARGING_STATE_CHOICES: [&str; 5] = [
+    "Charging",
+    "EVConnected",
+    "SuspendedEV",
+    "SuspendedEVSE",
+    "Idle",
 ];
 
 /// State-driven real actions: built straight from state, no dialog.
@@ -202,7 +207,7 @@ pub(crate) fn connector_ref(s: &CsState, idx: usize) -> ConnectorRef {
     }
 }
 
-/// Map a connector state-table row (see `ConnectorState::rows`). Charge Limit (row 15) is
+/// Map a connector state-table row (see `ConnectorState::rows`). Charge Limit (row 16) is
 /// read-only.
 pub(crate) fn conn_edit_field(row: usize) -> Option<EditField> {
     Some(match row {
@@ -220,7 +225,8 @@ pub(crate) fn conn_edit_field(row: usize) -> Option<EditField> {
         11 => EditField::Soc,
         12 => EditField::Temperature,
         13 => EditField::Status,
-        14 => EditField::Rfid,
+        14 => EditField::ChargingState,
+        15 => EditField::Rfid,
         _ => return None,
     })
 }
@@ -238,6 +244,10 @@ pub(crate) fn edit_kind(s: &CsState, scope: Scope, cs: bool, field: EditField) -
         EditField::Status => EditKind::Choice(choice(
             &STATUS_CHOICES,
             conn.map_or("", |c| c.status.as_str()),
+        )),
+        EditField::ChargingState => EditKind::Choice(choice(
+            &CHARGING_STATE_CHOICES,
+            conn.map_or("", |c| c.charging_state.as_str()),
         )),
         EditField::EvseId => EditKind::Number(number(conn.map_or(1.0, |c| c.evse_id as f64))),
         EditField::ConnectorId => {
@@ -283,6 +293,11 @@ pub(crate) fn apply_edit(s: &mut CsState, edit: &EditOverlay, value: ResolvedEdi
                 match edit.field {
                     EditField::Phases => c.phases = value,
                     EditField::Status => c.status = value,
+                    EditField::ChargingState => {
+                        if let Some(cs) = ChargingState::parse(&value) {
+                            c.charging_state = cs;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -327,7 +342,7 @@ pub(crate) fn state_payload(s: &CsState, name: &str, scope: Scope) -> serde_json
         .or_else(|| s.connectors.first());
     let evse = conn.map_or(1, |c| c.evse_id);
     let cid = conn.map_or(1, |c| c.connector_id);
-    let rfid = conn.map(|c| c.rfid.clone()).unwrap_or_default();
+    let rfid = conn.map_or_default(|c| c.rfid.clone());
     match name {
         "Authorize" => serde_json::json!({
             "idToken": { "idToken": rfid, "type": "Central" },
@@ -348,7 +363,7 @@ pub(crate) fn state_payload(s: &CsState, name: &str, scope: Scope) -> serde_json
         }),
         "StatusNotification" => serde_json::json!({
             "timestamp": rfc3339_now(),
-            "connectorStatus": conn.map(|c| c.status.clone()).unwrap_or_default(),
+            "connectorStatus": conn.map_or_default(|c| c.status.clone()),
             "evseId": evse,
             "connectorId": cid,
         }),
@@ -589,8 +604,40 @@ mod tests {
         assert!(matches!(conn_edit_field(0), Some(EditField::EvseId)));
         assert!(matches!(conn_edit_field(4), Some(EditField::Current(0))));
         assert!(matches!(conn_edit_field(13), Some(EditField::Status)));
-        assert!(matches!(conn_edit_field(14), Some(EditField::Rfid)));
-        assert!(conn_edit_field(15).is_none()); // Charge Limit row is read-only
+        assert!(matches!(
+            conn_edit_field(14),
+            Some(EditField::ChargingState)
+        ));
+        assert!(matches!(conn_edit_field(15), Some(EditField::Rfid)));
+        assert!(conn_edit_field(16).is_none()); // Charge Limit row is read-only
+    }
+
+    #[test]
+    /// OC-R-198 — the charging state edit offers exactly the five OCPP names.
+    fn ut_charging_state_choices_are_the_five_names() {
+        assert_eq!(
+            CHARGING_STATE_CHOICES,
+            [
+                "Charging",
+                "EVConnected",
+                "SuspendedEV",
+                "SuspendedEVSE",
+                "Idle"
+            ]
+        );
+        for n in CHARGING_STATE_CHOICES {
+            assert!(ChargingState::parse(n).is_some());
+        }
+    }
+
+    #[test]
+    /// OC-R-198 — the charging state is edited through a choice list like the status.
+    fn ut_charging_state_edit_is_a_choice() {
+        let s = state_with(&[1]);
+        assert!(matches!(
+            edit_kind(&s, Scope::evse(1, None), false, EditField::ChargingState),
+            Some(EditKind::Choice(_))
+        ));
     }
 
     #[test]
