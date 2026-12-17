@@ -387,7 +387,7 @@ pub(crate) fn start_event(s: &mut CsState, scope: Scope) -> serde_json::Value {
         "timestamp": rfc3339_now(),
         "triggerReason": "Authorized",
         "seqNo": seq,
-        "transactionInfo": { "transactionId": tx },
+        "transactionInfo": { "transactionId": tx, "chargingState": c.charging_state.as_str() },
         "idToken": { "idToken": c.rfid, "type": "Central" },
         "evse": { "id": c.evse_id, "connectorId": c.connector_id },
     })
@@ -400,6 +400,7 @@ pub(crate) fn stop_event(s: &mut CsState, scope: Scope) -> Option<serde_json::Va
     let seq = s.connectors[i].next_seq();
     s.connectors[i].status = "Available".to_string();
     s.connectors[i].transaction_id = None;
+    s.connectors[i].charging_state = ChargingState::Idle;
     s.connectors[i].limit = None;
     s.connectors[i].tx_confirmed = false;
     let c = &s.connectors[i];
@@ -408,7 +409,7 @@ pub(crate) fn stop_event(s: &mut CsState, scope: Scope) -> Option<serde_json::Va
         "timestamp": rfc3339_now(),
         "triggerReason": "StopAuthorized",
         "seqNo": seq,
-        "transactionInfo": { "transactionId": tx },
+        "transactionInfo": { "transactionId": tx, "chargingState": c.charging_state.as_str() },
         "idToken": { "idToken": c.rfid, "type": "Central" },
     }))
 }
@@ -681,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-070 — a started transaction mints an id and puts the connector into a charging state.
+    /// OC-R-070 — a started transaction mints an id and puts the connector into the in-use status.
     fn ut_start_event_mints_tx_and_occupies() {
         let mut s = state_with(&[1]);
         let ev = start_event(&mut s, Scope::evse(1, None));
@@ -690,6 +691,55 @@ mod tests {
         assert_eq!(s.connectors[0].status, "Occupied");
         assert_eq!(s.connectors[0].session_energy, 0.0);
         assert!(s.connectors[0].transaction_id.is_some());
+    }
+
+    #[test]
+    /// OC-R-203, OC-R-204 — a started transaction reports the connector's charging state and leaves it unchanged.
+    fn ut_start_event_reports_and_keeps_charging_state() {
+        let mut s = state_with(&[1]);
+        s.connectors[0].charging_state = ChargingState::EVConnected;
+        let ev = start_event(&mut s, Scope::evse(1, None));
+        assert_eq!(ev["transactionInfo"]["chargingState"], "EVConnected");
+        assert_eq!(s.connectors[0].charging_state, ChargingState::EVConnected);
+    }
+
+    #[test]
+    /// OC-R-203, OC-R-205, OC-R-206 — ending a transaction sets the charging state to `Idle` before the event is built, so the event reports `Idle`.
+    fn ut_stop_event_sets_idle_before_building() {
+        let mut s = state_with(&[1]);
+        start_event(&mut s, Scope::evse(1, None));
+        s.connectors[0].charging_state = ChargingState::Charging;
+        let ev = stop_event(&mut s, Scope::evse(1, None)).expect("an active transaction ends");
+        assert_eq!(ev["transactionInfo"]["chargingState"], "Idle");
+        assert_eq!(s.connectors[0].charging_state, ChargingState::Idle);
+    }
+
+    #[test]
+    /// OC-R-203 — start and stop events with a charging state decode against both 2.x request types.
+    fn ut_start_stop_events_decode_with_charging_state() {
+        use ferrowl_ocpp::v2_0_1::enumerations::ChargingStateEnumType as E0;
+        use ferrowl_ocpp::v2_1::enumerations::ChargingStateEnumType as E1;
+        use ferrowl_ocpp::{Action21, Action201, V2_0_1, V2_1, Version};
+        let mut s = state_with(&[1]);
+        s.connectors[0].charging_state = ChargingState::EVConnected;
+        let start = start_event(&mut s, Scope::evse(1, None));
+        let stop = stop_event(&mut s, Scope::evse(1, None)).expect("an active transaction ends");
+        let (Action201::TransactionEvent(a), Action201::TransactionEvent(b)) = (
+            V2_0_1::decode_call("TransactionEvent", start.clone()).expect("2.0.1 start decodes"),
+            V2_0_1::decode_call("TransactionEvent", stop.clone()).expect("2.0.1 stop decodes"),
+        ) else {
+            panic!("TransactionEvent expected");
+        };
+        assert_eq!(a.transaction_info.charging_state, Some(E0::EVConnected));
+        assert_eq!(b.transaction_info.charging_state, Some(E0::Idle));
+        let (Action21::TransactionEvent(a), Action21::TransactionEvent(b)) = (
+            V2_1::decode_call("TransactionEvent", start).expect("2.1 start decodes"),
+            V2_1::decode_call("TransactionEvent", stop).expect("2.1 stop decodes"),
+        ) else {
+            panic!("TransactionEvent expected");
+        };
+        assert_eq!(a.transaction_info.charging_state, Some(E1::EVConnected));
+        assert_eq!(b.transaction_info.charging_state, Some(E1::Idle));
     }
 
     #[test]

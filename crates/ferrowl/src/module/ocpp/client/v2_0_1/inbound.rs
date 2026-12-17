@@ -29,7 +29,7 @@ use ferrowl_ocpp::{Action201, CallError, CallErrorCode, Response201, V2_0_1, Ver
 use crate::module::ocpp::client::backend::OcppSender;
 use crate::module::ocpp::client::config::ConfigKey;
 use crate::module::ocpp::client::handler::Inbound;
-use crate::module::ocpp::client::v2_0_1::state::CsState;
+use crate::module::ocpp::client::v2_0_1::state::{ChargingState, CsState};
 use crate::module::ocpp::client::v2_common::clear_limit_by_purpose;
 use crate::module::ocpp::lock::{with_state, with_state_mut};
 
@@ -124,6 +124,7 @@ impl Inbound for V2_0_1 {
                     c.status = "Available".to_string();
                     c.transaction_id = None;
                     c.session_energy = 0.0;
+                    c.charging_state = ChargingState::Idle;
                 }
                 (
                     Ok(Response201::Reset(Box::new(ResetResponse {
@@ -334,6 +335,7 @@ impl Inbound for V2_0_1 {
                             c.transaction_id = None;
                             c.limit = None;
                             c.status = "Available".to_string();
+                            c.charging_state = ChargingState::Idle;
                             format!("stopped tx {tx} on evse {}", c.evse_id)
                         }
                         None => format!("no active tx {tx}"),
