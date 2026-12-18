@@ -53,10 +53,9 @@ impl ObservedTable {
     /// `read_words`, so it needs every address discovered so far rather than a bounded slice.
     /// Empty (not absent) when `key` has never been written.
     pub fn dump(&self, key: &crate::Key<SlaveKey>) -> Vec<(u16, u16)> {
-        self.values
-            .get(key)
-            .map(|region| region.iter().map(|(addr, word)| (*addr, *word)).collect())
-            .unwrap_or_default()
+        self.values.get(key).map_or_else(Vec::new, |region| {
+            region.iter().map(|(addr, word)| (*addr, *word)).collect()
+        })
     }
 
     /// Mark `slave` as seen without writing any address's value (MB-R-144's exception-response

@@ -561,8 +561,7 @@ where
                 let sel = self.msg_table.state.table_state().selected()?;
                 self.entries[i].messages.get(sel).cloned()
             })
-            .map(|m| serde_json::to_string_pretty(&m.payload).unwrap_or_default())
-            .unwrap_or_default();
+            .map_or_default(|m| serde_json::to_string_pretty(&m.payload).unwrap_or_default());
         // Only reset the viewer when the selected payload actually changes; otherwise the periodic
         // refresh would snap its scroll position back to the top every tick.
         if content != self.code_content {

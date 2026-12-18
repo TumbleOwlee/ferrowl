@@ -82,8 +82,7 @@ impl RecordLog {
     pub fn records_for(&self, slave: UnitId) -> Vec<MonitorRecord> {
         self.records
             .get(&slave)
-            .map(|e| e.ring.iter().cloned().collect())
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |e| e.ring.iter().cloned().collect())
     }
 
     /// Current generation for `slave` (total pushes ever applied to its ring) — `0` for a slave

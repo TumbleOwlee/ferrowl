@@ -1,13 +1,73 @@
 //! OCPP 2.0.1 charging-station state, split by level. [`CsState`] holds the CS-wide data (boot
 //! identity, the variable store answering GetVariables / mutated by SetVariables, the latest CSMS
 //! reservation, the heartbeat cadence) plus a list of [`ConnectorState`]s. Each connector carries
-//! its EVSE id, 2.0.1 status enum, metering, and a locally-minted string transaction (with a seq
+//! its EVSE id, 2.0.1 status enum, charging state, metering, and a locally-minted string transaction (with a seq
 //! counter). Shared (behind `parking_lot::RwLock`) between view, inbound handler, and Lua sim.
 
 use crate::module::ocpp::client::backend::rfc3339_now;
 pub use crate::module::ocpp::client::config::ConfigKey;
 
-/// One connector's live state (EVSE id, metering, status, transaction) for OCPP 2.0.1.
+/// The OCPP 2.x `ChargingStateEnumType`, held per connector and reported in every client-built
+/// `TransactionEvent`. Shared by 2.0.1 and 2.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChargingState {
+    Charging,
+    EVConnected,
+    SuspendedEV,
+    SuspendedEVSE,
+    Idle,
+}
+
+impl ChargingState {
+    /// The OCPP wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Charging => "Charging",
+            Self::EVConnected => "EVConnected",
+            Self::SuspendedEV => "SuspendedEV",
+            Self::SuspendedEVSE => "SuspendedEVSE",
+            Self::Idle => "Idle",
+        }
+    }
+
+    /// Exact, case-sensitive match of the five OCPP names.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "Charging" => Self::Charging,
+            "EVConnected" => Self::EVConnected,
+            "SuspendedEV" => Self::SuspendedEV,
+            "SuspendedEVSE" => Self::SuspendedEVSE,
+            "Idle" => Self::Idle,
+            _ => return None,
+        })
+    }
+}
+
+impl From<ChargingState> for ferrowl_ocpp::v2_0_1::enumerations::ChargingStateEnumType {
+    fn from(c: ChargingState) -> Self {
+        match c {
+            ChargingState::Charging => Self::Charging,
+            ChargingState::EVConnected => Self::EVConnected,
+            ChargingState::SuspendedEV => Self::SuspendedEV,
+            ChargingState::SuspendedEVSE => Self::SuspendedEVSE,
+            ChargingState::Idle => Self::Idle,
+        }
+    }
+}
+
+impl From<ChargingState> for ferrowl_ocpp::v2_1::enumerations::ChargingStateEnumType {
+    fn from(c: ChargingState) -> Self {
+        match c {
+            ChargingState::Charging => Self::Charging,
+            ChargingState::EVConnected => Self::EVConnected,
+            ChargingState::SuspendedEV => Self::SuspendedEV,
+            ChargingState::SuspendedEVSE => Self::SuspendedEVSE,
+            ChargingState::Idle => Self::Idle,
+        }
+    }
+}
+
+/// One connector's live state (EVSE id, metering, status, charging state, transaction) for OCPP 2.0.1.
 pub struct ConnectorState {
     pub evse_id: i64,
     pub connector_id: i64,
@@ -21,6 +81,7 @@ pub struct ConnectorState {
     pub soc: f64,
     pub temperature: f64,
     pub status: String,
+    pub charging_state: ChargingState,
     pub rfid: String,
     pub transaction_id: Option<String>,
     /// Set once the CSMS has acknowledged the `TransactionEvent(Started)`. Auto-MeterValues only
@@ -64,6 +125,7 @@ impl ConnectorState {
             soc: 0.0,
             temperature: 25.0,
             status: "Available".to_string(),
+            charging_state: ChargingState::Idle,
             rfid: "DEADBEEF".to_string(),
             transaction_id: None,
             tx_confirmed: false,
@@ -124,6 +186,11 @@ impl ConnectorState {
             nv("State of Charge", "%", format!("{:.1}", self.soc)),
             nv("Temperature", "°C", format!("{:.1}", self.temperature)),
             nv("Status", "", self.status.clone()),
+            nv(
+                "Charging State",
+                "",
+                self.charging_state.as_str().to_string(),
+            ),
             nv("RFID", "", self.rfid.clone()),
             nv(
                 "Charge Limit",
@@ -183,6 +250,7 @@ impl ConnectorState {
             "State of Charge" => Vt::Float(self.soc),
             "Temperature" => Vt::Float(self.temperature),
             "Status" => Vt::String(self.status.clone()),
+            "Charging State" => Vt::String(self.charging_state.as_str().to_string()),
             "RFID" => Vt::String(self.rfid.clone()),
             "Reserved RFID" => Vt::String(self.reserved_rfid.clone().unwrap_or_default()),
             "Reservation ID" => match self.reservation_id {
@@ -268,6 +336,10 @@ impl ConnectorState {
             },
             ("Used Phases", Vt::String(s)) => self.phases.clone_from(s),
             ("Status", Vt::String(s)) => self.status.clone_from(s),
+            ("Charging State", Vt::String(s)) => match ChargingState::parse(s) {
+                Some(cs) => self.charging_state = cs,
+                None => return false,
+            },
             ("RFID", Vt::String(s)) => self.rfid.clone_from(s),
             ("Charge Limit", _) => match num(&value) {
                 Some(n) => self.limit = Some(n),
@@ -497,8 +569,85 @@ impl CsState {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectorState, CsState};
+    use super::{ChargingState, ConnectorState, CsState};
     use ferrowl_lua::module::ValueType as Vt;
+
+    #[test]
+    /// OC-R-199 — a new 2.x connector's charging state is `Idle`.
+    fn ut_charging_state_defaults_to_idle() {
+        let c = ConnectorState::new(1, 1);
+        assert_eq!(c.charging_state, ChargingState::Idle);
+        assert!(matches!(c.get_field("Charging State"), Some(Vt::String(s)) if s == "Idle"));
+    }
+
+    #[test]
+    /// OC-R-198 — the five OCPP charging state names parse and print unchanged, nothing else parses.
+    fn ut_charging_state_names_round_trip() {
+        for n in [
+            "Charging",
+            "EVConnected",
+            "SuspendedEV",
+            "SuspendedEVSE",
+            "Idle",
+        ] {
+            assert_eq!(ChargingState::parse(n).map(ChargingState::as_str), Some(n));
+        }
+        assert_eq!(ChargingState::parse("charging"), None);
+        assert_eq!(ChargingState::parse("Occupied"), None);
+        assert_eq!(ChargingState::parse(""), None);
+    }
+
+    #[test]
+    fn ut_charging_state_into_rust_ocpp() {
+        use ferrowl_ocpp::v2_0_1::enumerations::ChargingStateEnumType as E0;
+        use ferrowl_ocpp::v2_1::enumerations::ChargingStateEnumType as E1;
+        assert_eq!(E0::from(ChargingState::Charging), E0::Charging);
+        assert_eq!(E0::from(ChargingState::EVConnected), E0::EVConnected);
+        assert_eq!(E0::from(ChargingState::SuspendedEV), E0::SuspendedEV);
+        assert_eq!(E0::from(ChargingState::SuspendedEVSE), E0::SuspendedEVSE);
+        assert_eq!(E0::from(ChargingState::Idle), E0::Idle);
+        assert_eq!(E1::from(ChargingState::Charging), E1::Charging);
+        assert_eq!(E1::from(ChargingState::EVConnected), E1::EVConnected);
+        assert_eq!(E1::from(ChargingState::SuspendedEV), E1::SuspendedEV);
+        assert_eq!(E1::from(ChargingState::SuspendedEVSE), E1::SuspendedEVSE);
+        assert_eq!(E1::from(ChargingState::Idle), E1::Idle);
+    }
+
+    #[test]
+    /// OC-R-198, OC-R-200 — setting the charging state changes neither status nor metering.
+    fn ut_set_charging_state_leaves_status_and_metering() {
+        let mut c = ConnectorState::new(1, 1);
+        let before = (
+            c.status.clone(),
+            c.voltage,
+            c.current,
+            c.power,
+            c.session_energy,
+            c.total_energy,
+            c.soc,
+        );
+        assert!(c.set_field("Charging State", Vt::String("Charging".into())));
+        assert!(matches!(c.get_field("Charging State"), Some(Vt::String(s)) if s == "Charging"));
+        let after = (
+            c.status.clone(),
+            c.voltage,
+            c.current,
+            c.power,
+            c.session_energy,
+            c.total_energy,
+            c.soc,
+        );
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    /// OC-E-099 — an unknown charging state name or a non-string value is rejected and the field stays.
+    fn ut_set_charging_state_rejects_unknown_name() {
+        let mut c = ConnectorState::new(1, 1);
+        assert!(!c.set_field("Charging State", Vt::String("Plugged".into())));
+        assert!(!c.set_field("Charging State", Vt::Int(1)));
+        assert_eq!(c.charging_state, ChargingState::Idle);
+    }
 
     #[test]
     /// OC-R-061 — the 2.0.1 CS builds a MeterValues request from a connector's live transaction state that decodes as valid.

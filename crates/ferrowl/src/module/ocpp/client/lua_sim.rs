@@ -628,6 +628,43 @@ mod tests {
         assert_eq!(q.lock().front().unwrap().0, Scope::evse(1, Some(1)));
     }
 
+    #[test]
+    /// OC-R-198, OC-R-201 — a script sets and reads a connector's charging state and nothing is queued.
+    fn ut_script_sets_charging_state_without_sending() {
+        let state = Arc::new(RwLock::new(Cs201::default()));
+        let q = queue();
+        let cs = ClientCsHandle::new(state, q.clone(), StatusCell::default());
+        let conn = cs.connector(1);
+        conn.write(
+            "Charging State".into(),
+            ValueType::String("Charging".into()),
+        )
+        .unwrap();
+        assert!(matches!(
+            conn.read("Charging State".into()),
+            Ok(ValueType::String(s)) if s == "Charging"
+        ));
+        assert!(q.lock().is_empty());
+    }
+
+    #[test]
+    /// OC-E-099 — a script setting an unknown charging state name gets the connector field error and the value stays.
+    fn ut_script_set_unknown_charging_state_raises() {
+        let state = Arc::new(RwLock::new(Cs201::default()));
+        let cs = ClientCsHandle::new(state, queue(), StatusCell::default());
+        let conn = cs.connector(1);
+        let msg =
+            err_text(conn.write("Charging State".into(), ValueType::String("Plugged".into())));
+        assert!(
+            msg.contains("cannot set connector field 'Charging State'"),
+            "{msg}"
+        );
+        assert!(matches!(
+            conn.read("Charging State".into()),
+            Ok(ValueType::String(s)) if s == "Idle"
+        ));
+    }
+
     fn client_handle() -> ClientCsHandle<Cs16> {
         let state = Arc::new(RwLock::new(Cs16::default()));
         let queue: ScopedActionQueue = Arc::new(Mutex::new(VecDeque::new()));

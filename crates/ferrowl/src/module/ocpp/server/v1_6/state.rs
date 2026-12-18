@@ -192,11 +192,9 @@ impl OcppFields for ConnectorState {
             "Temperature" => ValueType::Float(self.temperature),
             "Status" => ValueType::String(self.status.clone()),
             "Rfid" => ValueType::String(self.rfid.clone()),
-            "TransactionId" => ValueType::String(
-                self.transaction_id
-                    .map(|t| t.to_string())
-                    .unwrap_or_default(),
-            ),
+            "TransactionId" => {
+                ValueType::String(self.transaction_id.map_or_default(|t| t.to_string()))
+            }
             "ChargeLimit" => {
                 let l = self.limit?;
                 ValueType::Float(l)
@@ -346,9 +344,7 @@ impl EntryStateT for ConnectorState {
             (
                 "TransactionId".into(),
                 String::new(),
-                self.transaction_id
-                    .map(|t| t.to_string())
-                    .unwrap_or_default(),
+                self.transaction_id.map_or_default(|t| t.to_string()),
             ),
             ("Phases".into(), String::new(), self.phases.clone()),
             limit_field("ChargeLimit", self.limit, &self.limit_unit),

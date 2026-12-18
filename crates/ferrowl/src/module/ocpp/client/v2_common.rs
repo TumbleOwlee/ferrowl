@@ -17,7 +17,7 @@
 
 use crate::module::ocpp::client::backend::{boot_interval, rfc3339_now};
 use crate::module::ocpp::client::config::ConfigKey;
-use crate::module::ocpp::client::v2_0_1::state::CsState;
+use crate::module::ocpp::client::v2_0_1::state::{ChargingState, CsState};
 use crate::module::ocpp::client::view::{
     ClientState, EditField, EditKind, EditOverlay, NvRowData, PHASE_CHOICES, ResolvedEdit, choice,
     number, parse_id, text_input,
@@ -107,19 +107,16 @@ impl ClientState for CsState {
             .collect()
     }
     fn conn_state_rows(&self, idx: usize) -> Vec<NvRowData> {
-        self.connectors
-            .get(idx)
-            .map(|c| {
-                c.rows()
-                    .into_iter()
-                    .map(|r| NvRowData {
-                        name: r.name,
-                        unit: r.unit,
-                        value: r.value,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.connectors.get(idx).map_or_default(|c| {
+            c.rows()
+                .into_iter()
+                .map(|r| NvRowData {
+                    name: r.name,
+                    unit: r.unit,
+                    value: r.value,
+                })
+                .collect()
+        })
     }
     fn config(&self) -> &[ConfigKey] {
         &self.config
@@ -140,6 +137,14 @@ const STATUS_CHOICES: [&str; 5] = [
     "Reserved",
     "Unavailable",
     "Faulted",
+];
+
+const CHARGING_STATE_CHOICES: [&str; 5] = [
+    "Charging",
+    "EVConnected",
+    "SuspendedEV",
+    "SuspendedEVSE",
+    "Idle",
 ];
 
 /// State-driven real actions: built straight from state, no dialog.
@@ -202,7 +207,7 @@ pub(crate) fn connector_ref(s: &CsState, idx: usize) -> ConnectorRef {
     }
 }
 
-/// Map a connector state-table row (see `ConnectorState::rows`). Charge Limit (row 15) is
+/// Map a connector state-table row (see `ConnectorState::rows`). Charge Limit (row 16) is
 /// read-only.
 pub(crate) fn conn_edit_field(row: usize) -> Option<EditField> {
     Some(match row {
@@ -220,7 +225,8 @@ pub(crate) fn conn_edit_field(row: usize) -> Option<EditField> {
         11 => EditField::Soc,
         12 => EditField::Temperature,
         13 => EditField::Status,
-        14 => EditField::Rfid,
+        14 => EditField::ChargingState,
+        15 => EditField::Rfid,
         _ => return None,
     })
 }
@@ -238,6 +244,10 @@ pub(crate) fn edit_kind(s: &CsState, scope: Scope, cs: bool, field: EditField) -
         EditField::Status => EditKind::Choice(choice(
             &STATUS_CHOICES,
             conn.map_or("", |c| c.status.as_str()),
+        )),
+        EditField::ChargingState => EditKind::Choice(choice(
+            &CHARGING_STATE_CHOICES,
+            conn.map_or("", |c| c.charging_state.as_str()),
         )),
         EditField::EvseId => EditKind::Number(number(conn.map_or(1.0, |c| c.evse_id as f64))),
         EditField::ConnectorId => {
@@ -283,6 +293,11 @@ pub(crate) fn apply_edit(s: &mut CsState, edit: &EditOverlay, value: ResolvedEdi
                 match edit.field {
                     EditField::Phases => c.phases = value,
                     EditField::Status => c.status = value,
+                    EditField::ChargingState => {
+                        if let Some(cs) = ChargingState::parse(&value) {
+                            c.charging_state = cs;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -327,7 +342,7 @@ pub(crate) fn state_payload(s: &CsState, name: &str, scope: Scope) -> serde_json
         .or_else(|| s.connectors.first());
     let evse = conn.map_or(1, |c| c.evse_id);
     let cid = conn.map_or(1, |c| c.connector_id);
-    let rfid = conn.map(|c| c.rfid.clone()).unwrap_or_default();
+    let rfid = conn.map_or_default(|c| c.rfid.clone());
     match name {
         "Authorize" => serde_json::json!({
             "idToken": { "idToken": rfid, "type": "Central" },
@@ -348,7 +363,7 @@ pub(crate) fn state_payload(s: &CsState, name: &str, scope: Scope) -> serde_json
         }),
         "StatusNotification" => serde_json::json!({
             "timestamp": rfc3339_now(),
-            "connectorStatus": conn.map(|c| c.status.clone()).unwrap_or_default(),
+            "connectorStatus": conn.map_or_default(|c| c.status.clone()),
             "evseId": evse,
             "connectorId": cid,
         }),
@@ -372,7 +387,7 @@ pub(crate) fn start_event(s: &mut CsState, scope: Scope) -> serde_json::Value {
         "timestamp": rfc3339_now(),
         "triggerReason": "Authorized",
         "seqNo": seq,
-        "transactionInfo": { "transactionId": tx },
+        "transactionInfo": { "transactionId": tx, "chargingState": c.charging_state.as_str() },
         "idToken": { "idToken": c.rfid, "type": "Central" },
         "evse": { "id": c.evse_id, "connectorId": c.connector_id },
     })
@@ -385,6 +400,7 @@ pub(crate) fn stop_event(s: &mut CsState, scope: Scope) -> Option<serde_json::Va
     let seq = s.connectors[i].next_seq();
     s.connectors[i].status = "Available".to_string();
     s.connectors[i].transaction_id = None;
+    s.connectors[i].charging_state = ChargingState::Idle;
     s.connectors[i].limit = None;
     s.connectors[i].tx_confirmed = false;
     let c = &s.connectors[i];
@@ -393,7 +409,7 @@ pub(crate) fn stop_event(s: &mut CsState, scope: Scope) -> Option<serde_json::Va
         "timestamp": rfc3339_now(),
         "triggerReason": "StopAuthorized",
         "seqNo": seq,
-        "transactionInfo": { "transactionId": tx },
+        "transactionInfo": { "transactionId": tx, "chargingState": c.charging_state.as_str() },
         "idToken": { "idToken": c.rfid, "type": "Central" },
     }))
 }
@@ -589,8 +605,40 @@ mod tests {
         assert!(matches!(conn_edit_field(0), Some(EditField::EvseId)));
         assert!(matches!(conn_edit_field(4), Some(EditField::Current(0))));
         assert!(matches!(conn_edit_field(13), Some(EditField::Status)));
-        assert!(matches!(conn_edit_field(14), Some(EditField::Rfid)));
-        assert!(conn_edit_field(15).is_none()); // Charge Limit row is read-only
+        assert!(matches!(
+            conn_edit_field(14),
+            Some(EditField::ChargingState)
+        ));
+        assert!(matches!(conn_edit_field(15), Some(EditField::Rfid)));
+        assert!(conn_edit_field(16).is_none()); // Charge Limit row is read-only
+    }
+
+    #[test]
+    /// OC-R-198 — the charging state edit offers exactly the five OCPP names.
+    fn ut_charging_state_choices_are_the_five_names() {
+        assert_eq!(
+            CHARGING_STATE_CHOICES,
+            [
+                "Charging",
+                "EVConnected",
+                "SuspendedEV",
+                "SuspendedEVSE",
+                "Idle"
+            ]
+        );
+        for n in CHARGING_STATE_CHOICES {
+            assert!(ChargingState::parse(n).is_some());
+        }
+    }
+
+    #[test]
+    /// OC-R-198 — the charging state is edited through a choice list like the status.
+    fn ut_charging_state_edit_is_a_choice() {
+        let s = state_with(&[1]);
+        assert!(matches!(
+            edit_kind(&s, Scope::evse(1, None), false, EditField::ChargingState),
+            Some(EditKind::Choice(_))
+        ));
     }
 
     #[test]
@@ -634,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-070 — a started transaction mints an id and puts the connector into a charging state.
+    /// OC-R-070 — a started transaction mints an id and puts the connector into the in-use status.
     fn ut_start_event_mints_tx_and_occupies() {
         let mut s = state_with(&[1]);
         let ev = start_event(&mut s, Scope::evse(1, None));
@@ -643,6 +691,55 @@ mod tests {
         assert_eq!(s.connectors[0].status, "Occupied");
         assert_eq!(s.connectors[0].session_energy, 0.0);
         assert!(s.connectors[0].transaction_id.is_some());
+    }
+
+    #[test]
+    /// OC-R-203, OC-R-204 — a started transaction reports the connector's charging state and leaves it unchanged.
+    fn ut_start_event_reports_and_keeps_charging_state() {
+        let mut s = state_with(&[1]);
+        s.connectors[0].charging_state = ChargingState::EVConnected;
+        let ev = start_event(&mut s, Scope::evse(1, None));
+        assert_eq!(ev["transactionInfo"]["chargingState"], "EVConnected");
+        assert_eq!(s.connectors[0].charging_state, ChargingState::EVConnected);
+    }
+
+    #[test]
+    /// OC-R-203, OC-R-205, OC-R-206 — ending a transaction sets the charging state to `Idle` before the event is built, so the event reports `Idle`.
+    fn ut_stop_event_sets_idle_before_building() {
+        let mut s = state_with(&[1]);
+        start_event(&mut s, Scope::evse(1, None));
+        s.connectors[0].charging_state = ChargingState::Charging;
+        let ev = stop_event(&mut s, Scope::evse(1, None)).expect("an active transaction ends");
+        assert_eq!(ev["transactionInfo"]["chargingState"], "Idle");
+        assert_eq!(s.connectors[0].charging_state, ChargingState::Idle);
+    }
+
+    #[test]
+    /// OC-R-203 — start and stop events with a charging state decode against both 2.x request types.
+    fn ut_start_stop_events_decode_with_charging_state() {
+        use ferrowl_ocpp::v2_0_1::enumerations::ChargingStateEnumType as E0;
+        use ferrowl_ocpp::v2_1::enumerations::ChargingStateEnumType as E1;
+        use ferrowl_ocpp::{Action21, Action201, V2_0_1, V2_1, Version};
+        let mut s = state_with(&[1]);
+        s.connectors[0].charging_state = ChargingState::EVConnected;
+        let start = start_event(&mut s, Scope::evse(1, None));
+        let stop = stop_event(&mut s, Scope::evse(1, None)).expect("an active transaction ends");
+        let (Action201::TransactionEvent(a), Action201::TransactionEvent(b)) = (
+            V2_0_1::decode_call("TransactionEvent", start.clone()).expect("2.0.1 start decodes"),
+            V2_0_1::decode_call("TransactionEvent", stop.clone()).expect("2.0.1 stop decodes"),
+        ) else {
+            panic!("TransactionEvent expected");
+        };
+        assert_eq!(a.transaction_info.charging_state, Some(E0::EVConnected));
+        assert_eq!(b.transaction_info.charging_state, Some(E0::Idle));
+        let (Action21::TransactionEvent(a), Action21::TransactionEvent(b)) = (
+            V2_1::decode_call("TransactionEvent", start).expect("2.1 start decodes"),
+            V2_1::decode_call("TransactionEvent", stop).expect("2.1 stop decodes"),
+        ) else {
+            panic!("TransactionEvent expected");
+        };
+        assert_eq!(a.transaction_info.charging_state, Some(E1::EVConnected));
+        assert_eq!(b.transaction_info.charging_state, Some(E1::Idle));
     }
 
     #[test]

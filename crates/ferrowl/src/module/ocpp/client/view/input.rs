@@ -326,6 +326,18 @@ impl<V: ClientVersion> ClientView<V> {
         self.sync_actions();
     }
 
+    /// The pretty-printed payload the raw-JSON send dialog opens with: the action's template,
+    /// prefilled from the connector `scope` resolves to.
+    pub(super) fn json_dialog_template(&self, name: &str, scope: Scope) -> String {
+        V::json_template(name)
+            .or_else(|| V::default_action(name).and_then(|a| V::encode_action(&a).ok()))
+            .map(|v| self.with_state(|s| V::prefill_from_state(s, name, scope, v)))
+            .map_or_else(
+                || "{}".to_string(),
+                |v| serde_json::to_string_pretty(&v).unwrap_or_default(),
+            )
+    }
+
     /// Enqueue the focused action for sending, or open a dialog when it needs more than state.
     fn trigger_action(&mut self) {
         let name = self.actions.state.get_value();
@@ -368,14 +380,7 @@ impl<V: ClientVersion> ClientView<V> {
                             V::json_actions().contains(&name.as_str()),
                             "{name} has no spec and is not a registered JSON action"
                         );
-                        let template = V::json_template(&name)
-                            .or_else(|| {
-                                V::default_action(&name).and_then(|a| V::encode_action(&a).ok())
-                            })
-                            .map_or_else(
-                                || "{}".to_string(),
-                                |v| serde_json::to_string_pretty(&v).unwrap_or_default(),
-                            );
+                        let template = self.json_dialog_template(&name, scope);
                         Box::new(ActionDialog::json_only(name, &template))
                     }
                 });
@@ -471,8 +476,7 @@ impl<V: ClientVersion> ClientView<V> {
         let selected = self.msg_table.state.table_state().selected();
         let content = selected
             .and_then(|i| self.visible_messages.get(i))
-            .map(|m| serde_json::to_string_pretty(&m.payload).unwrap_or_default())
-            .unwrap_or_default();
+            .map_or_default(|m| serde_json::to_string_pretty(&m.payload).unwrap_or_default());
         if content != self.code_content {
             self.code.state.set_content(&content);
             self.code_content = content;

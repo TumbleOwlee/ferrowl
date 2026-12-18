@@ -106,7 +106,7 @@ Built entirely from observed state, sent without a dialog:
 | 2.0.1 (8) | `SetNetworkProfile`, `SetVariableMonitoring`, `NotifyEVChargingNeeds`, `NotifyEVChargingSchedule`, `NotifyMonitoringReport`, `NotifyReport`, `ReportChargingProfiles`, `TransactionEvent` | OC-R-090, OC-R-091 |
 | 2.1 (16) | the 8 above plus `BatterySwap`, `GetCertificateChainStatus`, `OpenPeriodicEventStream`, `ReportDERControl`, `AdjustPeriodicEventStream`, `ChangeTransactionTariff`, `SetDefaultTariff`, `UpdateDynamicSchedule` | OC-R-090, OC-R-091 |
 
-Every raw-JSON action ships a template payload that decodes and validates against its own version's request type (OC-R-091). 2.1 overrides one shared template (`NotifyMonitoringReport`), whose 2.1 schema requires an extra field.
+Every raw-JSON action ships a template payload that decodes and validates against its own version's request type (OC-R-091). 2.1 overrides one shared template (`NotifyMonitoringReport`), whose 2.1 schema requires an extra field. The client's 2.x `TransactionEvent` template takes its `chargingState` from the targeted connector and still decodes against its version's request type (OC-R-207, OC-R-091).
 
 Everything else — including all 26 of 2.1's new actions not listed — has a typed dialog. Among 2.1's new actions, `RequestBatterySwap` and `NotifyAllowedEnergyTransfer` use the nested assembler; the rest are flat.
 
@@ -135,6 +135,7 @@ State split by level, shared between the view, the inbound handler, and the Lua 
 | phases, voltage, 3× current, power, frequency | `Used Phases`, `Voltage`, `Current L1`, `Current L2`, `Current L3`, `Power`, `Frequency` | metering, fed into `MeterValues` | OC-R-058, SC-R-085 |
 | total energy, session energy, state of charge, temperature | `Total Energy`, `Session Energy`, `State of Charge`, `Temperature` | metering | OC-R-058, SC-R-085 |
 | status | `Status` | the version's connector/EVSE status enum | OC-R-058, OC-R-122, SC-R-085 |
+| charging state (2.x only) | `Charging State` | the OCPP 2.x `ChargingStateEnumType`, default `Idle`, reported in every client-built `TransactionEvent` | OC-R-198, OC-R-199, OC-R-202, OC-R-203, SC-R-085 |
 | RFID tag | `RFID` | id tag this connector presents | OC-R-058, SC-R-085 |
 | transaction | — | 1.6: integer id assigned by the CSMS. 2.x: locally minted string id plus sequence counter and *confirmed* flag | OC-R-058, OC-R-070 |
 | charging limits | `Charge Limit`, `Default Charge Limit`, `Max Charge Limit`; 2.x also `External Charge Limit` | one per charging-profile purpose (transaction, default, maximum, and — 2.x only — external constraints), each with its own rate unit | OC-R-058, SC-R-085 |

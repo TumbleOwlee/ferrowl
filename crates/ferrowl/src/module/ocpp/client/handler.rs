@@ -145,7 +145,7 @@ impl<V: Inbound> CsActionHandler<V> for CsStateHandler<V> {
 mod tests {
     use super::*;
     use crate::module::ocpp::client::backend::OcppMessage;
-    use crate::module::ocpp::client::v2_0_1::state::CsState;
+    use crate::module::ocpp::client::v2_0_1::state::{ChargingState, CsState};
     use crate::module::ocpp::scope::Scope;
     use ferrowl_ocpp::{V2_0_1, V2_1, Version};
     use serde_json::json;
@@ -753,6 +753,74 @@ mod tests {
         assert!(st.connectors.iter().all(|c| c.status == "Available"));
         assert!(st.connectors.iter().all(|c| c.transaction_id.is_none()));
         assert_eq!(st.connectors[0].session_energy, 0.0);
+    }
+
+    #[test]
+    /// OC-R-208 — a reset sets every connector's charging state to `Idle`.
+    fn ut_reset_sets_every_charging_state_idle() {
+        let mut s = two_evses();
+        s.connectors[0].charging_state = ChargingState::Charging;
+        s.connectors[1].charging_state = ChargingState::SuspendedEV;
+        let h = handler_with(s);
+        responded::<V2_0_1>(&h, "Reset", json!({ "type": "Immediate" }));
+        let st = h.state.read();
+        assert!(
+            st.connectors
+                .iter()
+                .all(|c| c.charging_state == ChargingState::Idle)
+        );
+    }
+
+    #[test]
+    /// OC-R-208 — the 2.1 binding's reset sets every connector's charging state to `Idle`.
+    fn ut_v21_reset_sets_every_charging_state_idle() {
+        let mut s = two_evses();
+        s.connectors[0].charging_state = ChargingState::Charging;
+        s.connectors[1].charging_state = ChargingState::SuspendedEV;
+        let h = handler_with(s);
+        responded::<V2_1>(&h, "Reset", json!({ "type": "Immediate" }));
+        let st = h.state.read();
+        assert!(
+            st.connectors
+                .iter()
+                .all(|c| c.charging_state == ChargingState::Idle)
+        );
+    }
+
+    #[test]
+    /// OC-R-205 — a remote stop sets the stopped connector's charging state to `Idle` and leaves the others.
+    fn ut_remote_stop_sets_charging_state_idle() {
+        let mut s = two_evses();
+        s.connectors[0].transaction_id = Some("tx-1".into());
+        s.connectors[0].charging_state = ChargingState::Charging;
+        s.connectors[1].charging_state = ChargingState::Charging;
+        let state = Arc::new(RwLock::new(s));
+        drive(
+            &handler_with_state::<V2_0_1>(state.clone()),
+            "RequestStopTransaction",
+            json!({ "transactionId": "tx-1" }),
+        );
+        let st = state.read();
+        assert_eq!(st.connectors[0].charging_state, ChargingState::Idle);
+        assert_eq!(st.connectors[1].charging_state, ChargingState::Charging);
+    }
+
+    #[test]
+    /// OC-R-205 — the 2.1 binding's remote stop sets the stopped connector's charging state to `Idle`.
+    fn ut_v21_remote_stop_sets_charging_state_idle() {
+        let mut s = two_evses();
+        s.connectors[0].transaction_id = Some("tx-1".into());
+        s.connectors[0].charging_state = ChargingState::Charging;
+        s.connectors[1].charging_state = ChargingState::Charging;
+        let state = Arc::new(RwLock::new(s));
+        drive(
+            &handler_with_state::<V2_1>(state.clone()),
+            "RequestStopTransaction",
+            json!({ "transactionId": "tx-1" }),
+        );
+        let st = state.read();
+        assert_eq!(st.connectors[0].charging_state, ChargingState::Idle);
+        assert_eq!(st.connectors[1].charging_state, ChargingState::Charging);
     }
 
     #[test]

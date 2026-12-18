@@ -53,8 +53,7 @@ where
     fn get_value(&self) -> Self::ValueType {
         self.values
             .get(self.table_state.selected().unwrap_or(0))
-            .map(|v| (*v).clone())
-            .unwrap_or_default()
+            .map_or_else(V::default, |v| (*v).clone())
     }
 }
 

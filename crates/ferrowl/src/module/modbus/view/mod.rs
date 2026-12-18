@@ -1368,8 +1368,7 @@ fn decode_definition(
                 d.raw_value = d
                     .register
                     .encode(&v.clone().unscaled().to_string())
-                    .map(|raw| raw_hex(&raw))
-                    .unwrap_or_default();
+                    .map_or_default(|raw| raw_hex(&raw));
             }
             None => {
                 d.value = Value::Ascii(String::new());

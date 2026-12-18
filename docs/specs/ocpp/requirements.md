@@ -362,6 +362,16 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-062** — Losing the connection halts all automatic transmission and resets the heartbeat cadence counter.
 
+**OC-R-198** — In 2.0.1 and 2.1, each connector carries a charging state, one of `Charging`, `EVConnected`, `SuspendedEV`, `SuspendedEVSE`, `Idle`, which the operator sets like the connector's status.
+
+**OC-R-199** — A new 2.x connector's charging state is `Idle`.
+
+**OC-R-200** — Setting a connector's charging state (OC-R-198) changes neither its status nor its metering values.
+
+**OC-R-201** — Setting a connector's charging state (OC-R-198) transmits no message by itself.
+
+**OC-R-202** — Writing the device config never stores a 2.x connector's charging state (OC-R-198).
+
 ### Inbound Call handling
 
 **OC-R-063** — An inbound Call carrying a top-level connector/EVSE id the station lacks → CallError `PropertyConstraintViolation`. Id `0` and an absent id are always valid (the charge point itself).
@@ -380,7 +390,7 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 ### Transactions
 
-**OC-R-070** — A remotely started transaction mints a local transaction id, puts the targeted connector (absent an explicit target, the first) into a charging state, and transmits the transaction-start message (`StartTransaction` for 1.6, `TransactionEvent` with `eventType=Started` for 2.0.1/2.1) through the same send path the RFID/operator flow uses, so the CSMS learns the id via the normal wire message.
+**OC-R-070** — A remotely started transaction mints a local transaction id, puts the targeted connector (absent an explicit target, the first) into the in-use status OC-R-122 names, and transmits the transaction-start message (`StartTransaction` for 1.6, `TransactionEvent` with `eventType=Started` for 2.0.1/2.1) through the same send path the RFID/operator flow uses, so the CSMS learns the id via the normal wire message.
 
 **OC-R-136** — A remote stop clears the transaction (OC-R-070), clears the transaction-scoped charging limit, returns the connector to available.
 
@@ -389,6 +399,20 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 **OC-R-122** — Whenever a transaction-start message (`StartTransaction` or `TransactionEvent` `eventType=Started`) is transmitted, by RFID/operator action or accepted remote-start (OC-R-070), the same send also transmits a `StatusNotification` for that connector with its updated status: `ChargePointStatus::Charging` for 1.6, `ConnectorStatusEnumType::Occupied` for 2.0.1/2.1.
 
 **OC-R-072** — Ending a transaction clears only the transaction-scoped charging limit; default and maximum limits persist.
+
+**OC-R-203** — Every `TransactionEvent` the 2.x client builds from connector state carries `transactionInfo.chargingState` set to that connector's current charging state (OC-R-198).
+
+**OC-R-204** — Starting a 2.x transaction, by RFID, operator action or accepted remote start (OC-R-070), leaves the connector's charging state unchanged.
+
+**OC-R-205** — Clearing a 2.x connector's transaction by the stop shortcut, from the operator or a `C_OCPP` script, or by remote stop (OC-R-136) sets its charging state to `Idle`.
+
+**OC-R-206** — A 2.x `TransactionEvent` with `eventType=Ended` is built after OC-R-205 sets the charging state to `Idle`, so it carries `chargingState` `Idle`.
+
+**OC-R-207** — The 2.x `TransactionEvent` send dialog prefills `transactionInfo.chargingState` in its template with the current charging state (OC-R-198) of the connector selected in the view, or of the first connector when the charge-point level is selected.
+
+**OC-R-208** — A 2.x reset (OC-R-071) sets every connector's charging state to `Idle`.
+
+**OC-R-209** — A `C_OCPP` script's raw `TransactionEvent` for a 2.x connector carries that connector's current charging state (OC-R-198) as `transactionInfo.chargingState`.
 
 ---
 
