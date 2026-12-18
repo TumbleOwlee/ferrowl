@@ -144,6 +144,17 @@ pub trait ClientVersion: Version + Sized + 'static {
     /// entry (falls back to the serde-`Default` skeleton when `None`).
     fn json_template(name: &str) -> Option<serde_json::Value>;
 
+    /// Fills `payload` of the raw-JSON action `name` with values read from the connector `scope`
+    /// resolves to. The default leaves the payload unchanged.
+    fn prefill_from_state(
+        _s: &Self::Cs,
+        _name: &str,
+        _scope: Scope,
+        payload: serde_json::Value,
+    ) -> serde_json::Value {
+        payload
+    }
+
     /// The scope of the connector at list index `idx` (1.6 `Scope::connector`, 2.0.1 `Scope::evse`).
     fn scope_of(s: &Self::Cs, idx: usize) -> Scope;
 
@@ -1355,6 +1366,44 @@ mod tests {
         };
         assert!(msg.contains("Saved device config"), "unexpected: {msg}");
         assert!(path.exists());
+    }
+
+    #[test]
+    /// OC-E-102 — the operator's charging state edit on an EVSE with several connectors writes the first connector.
+    fn ut_shared_evse_edit_targets_first_connector() {
+        use crate::module::ocpp::client::v2_0_1::state::{ChargingState, CsState};
+        let mut s = CsState::default();
+        s.connectors.clear();
+        assert!(s.add_connector(1, 1));
+        assert!(s.add_connector(1, 2));
+        let scope = Scope::evse(1, Some(2));
+        let kind = V2_0_1::edit_kind(&s, scope, false, EditField::ChargingState)
+            .expect("charging state is editable");
+        let overlay = EditOverlay {
+            field: EditField::ChargingState,
+            scope,
+            kind,
+        };
+        V2_0_1::apply_edit(&mut s, &overlay, ResolvedEdit::Choice("Charging".into()));
+        assert_eq!(s.connectors[0].charging_state, ChargingState::Charging);
+        assert_eq!(s.connectors[1].charging_state, ChargingState::Idle);
+    }
+
+    #[test]
+    /// A prefill touches `TransactionEvent` only and keeps an undecodable payload as it is.
+    fn ut_prefill_leaves_other_actions() {
+        let s = crate::module::ocpp::client::v2_0_1::state::CsState::default();
+        let sc = Scope::evse(1, None);
+        let hb = serde_json::json!({});
+        assert_eq!(
+            V2_0_1::prefill_from_state(&s, "Heartbeat", sc, hb.clone()),
+            hb
+        );
+        let bad = serde_json::json!({"x": 1});
+        assert_eq!(
+            V2_0_1::prefill_from_state(&s, "TransactionEvent", sc, bad.clone()),
+            bad
+        );
     }
 
     #[test]

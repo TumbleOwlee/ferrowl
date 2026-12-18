@@ -20,7 +20,7 @@ use crate::module::ocpp::client::view::{
 };
 use crate::module::ocpp::config::device::ConnectorRef;
 use crate::module::ocpp::scope::Scope;
-use ferrowl_ocpp::V2_1;
+use ferrowl_ocpp::{V2_1, Version};
 
 impl ClientVersion for V2_1 {
     type Cs = CsState;
@@ -61,6 +61,28 @@ impl ClientVersion for V2_1 {
 
     fn json_template(name: &str) -> Option<serde_json::Value> {
         crate::module::ocpp::spec::v2_1::json_template(name)
+    }
+
+    fn prefill_from_state(
+        s: &CsState,
+        name: &str,
+        scope: Scope,
+        payload: serde_json::Value,
+    ) -> serde_json::Value {
+        if name != "TransactionEvent" {
+            return payload;
+        }
+        let Some(i) = common::connector_index(s, scope) else {
+            return payload;
+        };
+        match V2_1::decode_call(name, payload.clone()) {
+            Ok(ferrowl_ocpp::Action21::TransactionEvent(mut req)) => {
+                req.transaction_info.charging_state = Some(s.connectors[i].charging_state.into());
+                V2_1::encode_action(&ferrowl_ocpp::Action21::TransactionEvent(req))
+                    .unwrap_or(payload)
+            }
+            _ => payload,
+        }
     }
 
     fn scope_of(s: &CsState, idx: usize) -> Scope {
@@ -185,5 +207,71 @@ mod tests {
         );
         assert!(<V2_1 as ClientVersion>::stop_event(&mut s, sc).is_some());
         assert!(<V2_1 as ClientVersion>::active_meter_scopes(&s).is_empty());
+    }
+
+    #[test]
+    /// OC-R-207, OC-R-209 — the prefill sets `transactionInfo.chargingState` from the connector, on the template and on the skeleton, and the result still decodes.
+    fn ut_v21_prefill_sets_charging_state_from_connector() {
+        use crate::module::ocpp::client::v2_0_1::state::ChargingState;
+        let mut s = state();
+        s.connectors[0].charging_state = ChargingState::SuspendedEV;
+        let sc = Scope::evse(1, None);
+        let template = <V2_1 as ClientVersion>::json_template("TransactionEvent")
+            .expect("TransactionEvent has a template");
+        let skeleton = <V2_1 as ferrowl_ocpp::Version>::default_action("TransactionEvent")
+            .and_then(|a| <V2_1 as ferrowl_ocpp::Version>::encode_action(&a).ok())
+            .expect("TransactionEvent has a skeleton");
+        for base in [template, skeleton] {
+            let out = <V2_1 as ClientVersion>::prefill_from_state(&s, "TransactionEvent", sc, base);
+            assert_eq!(out["transactionInfo"]["chargingState"], "SuspendedEV");
+            assert!(<V2_1 as ferrowl_ocpp::Version>::decode_call("TransactionEvent", out).is_ok());
+        }
+    }
+
+    #[test]
+    /// OC-R-207 — the charge-point scope reads the first connector, an EVSE scope reads its own.
+    fn ut_v21_prefill_charge_point_scope_reads_first_connector() {
+        use crate::module::ocpp::client::v2_0_1::state::ChargingState;
+        let mut s = state();
+        assert!(s.add_connector(2, 2));
+        s.connectors[0].charging_state = ChargingState::Charging;
+        s.connectors[1].charging_state = ChargingState::SuspendedEVSE;
+        let t = <V2_1 as ClientVersion>::json_template("TransactionEvent").expect("template");
+        let at = |sc| {
+            <V2_1 as ClientVersion>::prefill_from_state(&s, "TransactionEvent", sc, t.clone())
+                ["transactionInfo"]["chargingState"]
+                .clone()
+        };
+        assert_eq!(at(Scope::CS), "Charging");
+        assert_eq!(at(Scope::evse(2, None)), "SuspendedEVSE");
+    }
+
+    #[test]
+    /// OC-E-100 — with no connector the template keeps its fixed `chargingState`.
+    fn ut_v21_prefill_without_connector_keeps_template() {
+        let mut s = state();
+        s.connectors.clear();
+        let t = <V2_1 as ClientVersion>::json_template("TransactionEvent").expect("template");
+        let out = <V2_1 as ClientVersion>::prefill_from_state(
+            &s,
+            "TransactionEvent",
+            Scope::evse(1, None),
+            t.clone(),
+        );
+        assert_eq!(out, t);
+        assert_eq!(out["transactionInfo"]["chargingState"], "Charging");
+    }
+
+    #[test]
+    fn ut_v21_prefill_unknown_evse_reads_first_connector() {
+        let s = state();
+        let t = <V2_1 as ClientVersion>::json_template("TransactionEvent").expect("template");
+        let out = <V2_1 as ClientVersion>::prefill_from_state(
+            &s,
+            "TransactionEvent",
+            Scope::evse(9, Some(9)),
+            t,
+        );
+        assert_eq!(out["transactionInfo"]["chargingState"], "Idle");
     }
 }

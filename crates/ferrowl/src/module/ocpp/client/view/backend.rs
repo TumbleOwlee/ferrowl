@@ -72,24 +72,37 @@ impl<V: ClientVersion> ClientView<V> {
     /// Drain and send one Lua-enqueued action. The transaction shortcuts map to a TransactionEvent
     /// for the action's connector; state-driven and other actions build their payload then merge.
     fn dispatch_lua_action(&mut self, scope: Scope, name: &str, overrides: serde_json::Value) {
+        if let Some((send_name, payload)) = self.lua_action_payload(scope, name, overrides) {
+            self.send_payload(&send_name, payload, scope);
+        }
+    }
+
+    /// The action name and payload a Lua-enqueued action sends, or `None` when there is nothing
+    /// to send (a stop without an active transaction).
+    fn lua_action_payload(
+        &mut self,
+        scope: Scope,
+        name: &str,
+        overrides: serde_json::Value,
+    ) -> Option<(String, serde_json::Value)> {
         let (send_name, mut payload) = match name {
             "StartTransaction" if V::has_tx_shortcuts() => {
                 ("TransactionEvent".to_string(), self.start_event(scope))
             }
-            "StopTransaction" if V::has_tx_shortcuts() => match self.stop_event(scope) {
-                Some(payload) => ("TransactionEvent".to_string(), payload),
-                None => return,
-            },
+            "StopTransaction" if V::has_tx_shortcuts() => {
+                ("TransactionEvent".to_string(), self.stop_event(scope)?)
+            }
             n if V::state_driven().contains(&n) => (name.to_string(), self.state_payload(n, scope)),
             _ => {
                 let template = V::default_action(name)
                     .and_then(|a| V::encode_action(&a).ok())
                     .unwrap_or_else(|| serde_json::json!({}));
+                let template = self.with_state(|s| V::prefill_from_state(s, name, scope, template));
                 (name.to_string(), template)
             }
         };
         merge_overrides(&mut payload, overrides);
-        self.send_payload(&send_name, payload, scope);
+        Some((send_name, payload))
     }
 
     fn make_handler(&self) -> V::Handler {
@@ -2200,5 +2213,103 @@ mod tests {
             first < 5,
             "globals survived the version change: first value {first}"
         );
+    }
+
+    fn set_charging_state<V: ClientVersion>(v: &ClientView<V>, name: &str)
+    where
+        V::Cs: crate::module::ocpp::client::lua_sim::ClientFields,
+    {
+        use crate::module::ocpp::client::lua_sim::ClientFields;
+        with_state_mut(&v.state, |s| {
+            assert!(s.conn_set(
+                1,
+                "Charging State",
+                ferrowl_lua::module::ValueType::String(name.into())
+            ));
+        });
+    }
+
+    #[test]
+    /// OC-R-207 — the raw-JSON send dialog opens with the selected connector's charging state.
+    fn ut_json_dialog_template_prefills_selected_connector() {
+        let v = client_view::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1, 0);
+        set_charging_state(&v, "SuspendedEV");
+        let text = v.json_dialog_template("TransactionEvent", Scope::evse(1, None));
+        let json: serde_json::Value = serde_json::from_str(&text).expect("template is JSON");
+        assert_eq!(json["transactionInfo"]["chargingState"], "SuspendedEV");
+    }
+
+    #[test]
+    /// OC-R-209 — a script's raw `TransactionEvent` carries the connector's charging state next to its overrides.
+    fn ut_script_raw_transaction_event_carries_charging_state() {
+        fn check<V: ClientVersion>(version: OcppVersion)
+        where
+            V::Cs: crate::module::ocpp::client::lua_sim::ClientFields,
+        {
+            let mut v = client_view::<V>(version, 0);
+            set_charging_state(&v, "EVConnected");
+            let (name, payload) = v
+                .lua_action_payload(
+                    Scope::evse(1, Some(1)),
+                    "TransactionEvent",
+                    serde_json::json!({ "seqNo": 3 }),
+                )
+                .expect("a raw action always has a payload");
+            assert_eq!(name, "TransactionEvent");
+            assert_eq!(payload["transactionInfo"]["chargingState"], "EVConnected");
+            assert_eq!(payload["seqNo"], 3);
+        }
+        check::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1);
+        check::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1);
+    }
+
+    #[test]
+    /// OC-E-101 — a `transactionInfo` override replaces the prefilled object and fails to decode.
+    fn ut_script_transaction_info_override_fails_decode() {
+        use ferrowl_ocpp::Version;
+        let mut v = client_view::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1, 0);
+        let (_, payload) = v
+            .lua_action_payload(
+                Scope::evse(1, Some(1)),
+                "TransactionEvent",
+                serde_json::json!({ "transactionInfo": "x" }),
+            )
+            .expect("a raw action always has a payload");
+        assert_eq!(payload["transactionInfo"], "x");
+        assert!(ferrowl_ocpp::V2_0_1::decode_call("TransactionEvent", payload).is_err());
+    }
+
+    /// OC-E-098 — the charging state is kept while offline, and a `TransactionEvent` send fails as any offline send.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ut_offline_charging_state_kept_and_send_fails() {
+        use crate::module::ocpp::client::lua_sim::ClientFields;
+        let mut v = client_view::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1, 0);
+        set_charging_state(&v, "SuspendedEV");
+        v.dispatch_lua_action(
+            Scope::evse(1, Some(1)),
+            "TransactionEvent",
+            serde_json::json!({}),
+        );
+        wait_until_async(
+            "the offline send fails",
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_secs(5),
+            async || {
+                lines_of(&v.log)
+                    .await
+                    .iter()
+                    .any(|(lvl, l)| {
+                        *lvl == Level::Error && l.starts_with("TransactionEvent failed:")
+                    })
+                    .then_some(())
+            },
+        )
+        .await;
+        with_state(&v.state, |s| {
+            assert!(matches!(
+                s.conn_get(1, "Charging State"),
+                Some(ferrowl_lua::module::ValueType::String(c)) if c == "SuspendedEV"
+            ));
+        });
     }
 }
