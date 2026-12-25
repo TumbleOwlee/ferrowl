@@ -1319,6 +1319,27 @@ mod tests {
     }
 
     #[test]
+    /// OC-E-142, OC-R-261 — a `TxProfile` is rejected until the CS has stored the transaction ID of
+    /// the `StartTransaction` answer, and accepted from then on.
+    fn ut_tx_profile_before_the_transaction_id_is_stored_is_rejected() {
+        let h = handler_with(two_connectors());
+        let payload = set_profile(1, 1, "TxProfile", 0, 16.0);
+        assert_eq!(
+            answer(&h, "SetChargingProfile", payload.clone())["status"],
+            "Rejected"
+        );
+        <V1_6 as crate::module::ocpp::client::view::ClientVersion>::apply_post_send(
+            &mut h.state.write(),
+            "StartTransaction",
+            Scope::connector(1),
+            None,
+            &json!({ "transactionId": 42 }),
+        );
+        install(&h, payload);
+        assert_eq!(limits(&h, 1).tx, amps(16.0));
+    }
+
+    #[test]
     /// OC-R-264 — clearing answers `Accepted` when it removed a profile, else `Unknown`.
     fn ut_clear_answers_accepted_or_unknown() {
         let h = handler_with(two_connectors());

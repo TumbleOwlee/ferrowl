@@ -169,6 +169,7 @@
 | **OC-E-139** | Transaction started on a connector whose transaction is still running | the `TxProfile` profiles of the older transaction are removed (OC-R-072) |
 | **OC-E-140** | 2.x `TxProfile` that arrives before the CSMS has confirmed the transaction start | accepted, because the transaction counts as running once its ID exists, and removed again when the start fails (OC-R-261) |
 | **OC-E-141** | `:edit` confirmed while a `:stop` or `:restart` is still pending | the edit replaces that command, so the stored profiles are kept (OC-R-263, OC-R-268) |
+| **OC-E-142** | 1.6 `TxProfile` that arrives right after the `StartTransaction` answer, before the CS has stored its transaction ID | answered `Rejected`, because the transaction counts as running only once the CS has stored the ID (OC-R-261) |
 
 ---
 
