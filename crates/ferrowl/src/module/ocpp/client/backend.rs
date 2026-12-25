@@ -477,14 +477,25 @@ impl<V: Version> OcppSender<V> {
 /// (`ClientView::send_payload`) and an accepted remote-start (`spawn_remote_transaction_start`, OC-
 /// R-070). Best-effort: `send_scoped` already records a failure into the message log; there is no
 /// separate diagnostic log write here.
+///
+/// A 2.x transaction starts on the EVSE's first connector (OC-E-102), so the status of that
+/// connector is reported.
 pub(crate) async fn send_status_notification<V: ClientVersion>(
     sender: OcppSender<V>,
     state: &Arc<parking_lot::RwLock<V::Cs>>,
     scope: Scope,
 ) -> Result<Value, Error> {
+    let target = if scope.evse.is_some() {
+        Scope {
+            connector: None,
+            ..scope
+        }
+    } else {
+        scope
+    };
     let payload = {
         let s = state.read();
-        V::state_payload(&s, "StatusNotification", scope)
+        V::state_payload(&s, "StatusNotification", target)
     };
     let action = V::decode_call("StatusNotification", payload).map_err(Error::from)?;
     sender.send_scoped(action, scope).await
@@ -1247,5 +1258,33 @@ mod tests {
         );
         let _ = backend.stop().await;
         drop(socket);
+    }
+
+    #[tokio::test]
+    /// OC-R-122 — the `StatusNotification` coupled to a 2.x transaction start reports the EVSE's
+    /// first connector, the one the transaction starts on
+    async fn ut_transaction_start_status_reports_the_first_connector() {
+        use crate::module::ocpp::client::v2_0_1::state::CsState;
+
+        let mut cs = CsState::default();
+        cs.connectors.clear();
+        assert!(cs.add_connector(1, 1));
+        assert!(cs.add_connector(1, 2));
+        cs.connectors[0].status = "Occupied".into();
+        let state = Arc::new(parking_lot::RwLock::new(cs));
+        let messages: Messages = Arc::new(RwLock::new(Vec::new()));
+
+        let result = send_status_notification(
+            OcppSender::<ferrowl_ocpp::V2_0_1>::detached(messages.clone()),
+            &state,
+            Scope::evse(1, Some(2)),
+        )
+        .await;
+        assert!(result.is_err());
+
+        let recorded = messages.read().await;
+        assert_eq!(recorded[0].payload["connectorId"], 1);
+        assert_eq!(recorded[0].payload["connectorStatus"], "Occupied");
+        assert_eq!(recorded[0].scope, Scope::evse(1, Some(2)));
     }
 }

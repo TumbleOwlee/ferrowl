@@ -2584,4 +2584,54 @@ mod tests {
         assert_eq!(row.map(|r| r.value.as_str()), Some("Accepted"));
         v.stop_sim();
     }
+
+    fn assert_addressed_connector<V>(version: OcppVersion)
+    where
+        V: ClientVersion<Cs = crate::module::ocpp::client::v2_0_1::state::CsState>,
+    {
+        let mut v = client_view::<V>(version, 0);
+        v.with_state_mut(|s| {
+            s.connectors.clear();
+            s.add_connector(1, 1);
+            s.add_connector(1, 2);
+            s.connectors[1].status = "Faulted".into();
+            s.connectors[1].soc = 77.0;
+        });
+        let second = v.with_state(|s| ClientFields::conn_scope(s, 2));
+
+        let (_, status) = v
+            .lua_action_payload(second, "StatusNotification", serde_json::json!({}))
+            .unwrap();
+        assert_eq!(status["connectorId"], 2);
+        assert_eq!(status["connectorStatus"], "Faulted");
+
+        let (_, meter) = v
+            .lua_action_payload(second, "MeterValues", serde_json::json!({}))
+            .unwrap();
+        let sampled = meter["meterValue"][0]["sampledValue"].as_array().unwrap();
+        assert!(
+            sampled
+                .iter()
+                .any(|x| x["measurand"] == "SoC" && x["value"] == 77.0),
+            "{sampled:?}"
+        );
+
+        let (_, first) = v
+            .lua_action_payload(
+                Scope::evse(1, None),
+                "StatusNotification",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        assert_eq!(first["connectorId"], 1);
+        assert_eq!(first["connectorStatus"], "Available");
+    }
+
+    /// OC-E-107 — on a 2.x EVSE with several connectors, a script's `StatusNotification` and
+    /// `MeterValues` for one connector report that connector
+    #[test]
+    fn ut_script_send_reports_the_named_connector() {
+        assert_addressed_connector::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1);
+        assert_addressed_connector::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1);
+    }
 }

@@ -342,7 +342,16 @@ pub(crate) fn apply_edit(s: &mut CsState, edit: &EditOverlay, value: ResolvedEdi
 pub(crate) fn state_payload(s: &CsState, name: &str, scope: Scope) -> serde_json::Value {
     let conn = scope
         .evse
-        .and_then(|e| s.connector_by_evse(e))
+        .and_then(|e| {
+            scope
+                .connector
+                .and_then(|c| {
+                    s.connectors
+                        .iter()
+                        .find(|x| x.evse_id == e && x.connector_id == c)
+                })
+                .or_else(|| s.connector_by_evse(e))
+        })
         .or_else(|| s.connectors.first());
     let evse = conn.map_or(1, |c| c.evse_id);
     let cid = conn.map_or(1, |c| c.connector_id);
