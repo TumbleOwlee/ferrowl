@@ -13,8 +13,9 @@ use ferrowl_lua::module::ValueType;
 use ferrowl_ocpp::V1_6;
 
 use crate::module::ocpp::action_dialog::ActionSpec;
-use crate::module::ocpp::client::backend::{Messages, OcppSender, boot_interval, rfc3339_now};
+use crate::module::ocpp::client::backend::{Messages, OcppSender, rfc3339_now};
 use crate::module::ocpp::client::config::ConfigKey;
+use crate::module::ocpp::client::registration::Registration;
 use crate::module::ocpp::client::v1_6::handler::CsStateHandler;
 use crate::module::ocpp::client::v1_6::state::CsState;
 use crate::module::ocpp::client::view::{
@@ -94,8 +95,11 @@ impl ClientState for CsState {
     fn config_mut(&mut self) -> &mut Vec<ConfigKey> {
         &mut self.config
     }
-    fn heartbeat_interval_secs(&self) -> Option<u64> {
-        self.heartbeat_interval_secs
+    fn registration(&self) -> &Registration {
+        &self.registration
+    }
+    fn registration_mut(&mut self) -> &mut Registration {
+        &mut self.registration
     }
 }
 
@@ -360,10 +364,6 @@ impl ClientVersion for V1_6 {
         _started_tx: Option<&str>,
         response: &serde_json::Value,
     ) {
-        if name == "BootNotification" {
-            s.heartbeat_interval_secs = boot_interval(response);
-            return;
-        }
         let idx = scope
             .connector
             .and_then(|id| s.connectors.iter().position(|c| c.connector_id == id))
@@ -601,20 +601,6 @@ mod tests {
         assert_eq!(s.connectors[0].transaction_id, None);
         assert_eq!(s.connectors[0].limit, None);
         assert_eq!(s.connectors[0].status, "Available");
-    }
-
-    #[test]
-    /// OC-R-060 — the heartbeat cadence comes from the BootNotification response interval.
-    fn ut_apply_post_send_boot_sets_heartbeat_interval() {
-        let mut s = state_with(&[1]);
-        <V1_6 as ClientVersion>::apply_post_send(
-            &mut s,
-            "BootNotification",
-            Scope::CS,
-            None,
-            &serde_json::json!({ "interval": 90 }),
-        );
-        assert_eq!(s.heartbeat_interval_secs, Some(90));
     }
 
     #[test]

@@ -14,6 +14,7 @@
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use parking_lot::RwLock;
 use serde_json::Value;
@@ -148,15 +149,19 @@ impl<V: Inbound + ClientVersion<Cs = CsState>> CsActionHandler<V> for CsStateHan
 
     fn on_connected(&self) -> impl Future<Output = ()> + Send {
         let online = self.online.clone();
+        let state = self.state.clone();
         async move {
+            state.write().registration.connected(Instant::now());
             online.store(true, Ordering::Relaxed);
         }
     }
 
     fn on_disconnected(&self) -> impl Future<Output = ()> + Send {
         let online = self.online.clone();
+        let state = self.state.clone();
         async move {
             online.store(false, Ordering::Relaxed);
+            state.write().registration.disconnected();
         }
     }
 }
@@ -210,6 +215,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: Default::default(),
         };
         let device = OcppDeviceConfig::default();

@@ -15,8 +15,9 @@
 //! version-independent helpers those impls and the plumbing call (`unknown_evse`, `inbound_scope`,
 //! `clear_limit_by_purpose`, …) live here.
 
-use crate::module::ocpp::client::backend::{boot_interval, rfc3339_now};
+use crate::module::ocpp::client::backend::rfc3339_now;
 use crate::module::ocpp::client::config::ConfigKey;
+use crate::module::ocpp::client::registration::Registration;
 use crate::module::ocpp::client::v2_0_1::state::{ChargingState, CsState};
 use crate::module::ocpp::client::view::{
     ClientState, EditField, EditKind, EditOverlay, NvRowData, PHASE_CHOICES, ResolvedEdit, choice,
@@ -124,8 +125,11 @@ impl ClientState for CsState {
     fn config_mut(&mut self) -> &mut Vec<ConfigKey> {
         &mut self.config
     }
-    fn heartbeat_interval_secs(&self) -> Option<u64> {
-        self.heartbeat_interval_secs
+    fn registration(&self) -> &Registration {
+        &self.registration
+    }
+    fn registration_mut(&mut self) -> &mut Registration {
+        &mut self.registration
     }
 }
 
@@ -355,7 +359,16 @@ pub(crate) fn connector_status_payload(
 pub(crate) fn state_payload(s: &CsState, name: &str, scope: Scope) -> serde_json::Value {
     let conn = scope
         .evse
-        .and_then(|e| s.connector_by_evse(e))
+        .and_then(|e| {
+            scope
+                .connector
+                .and_then(|c| {
+                    s.connectors
+                        .iter()
+                        .find(|x| x.evse_id == e && x.connector_id == c)
+                })
+                .or_else(|| s.connector_by_evse(e))
+        })
         .or_else(|| s.connectors.first());
     let evse = conn.map_or(1, |c| c.evse_id);
     let cid = conn.map_or(1, |c| c.connector_id);
@@ -426,14 +439,11 @@ pub(crate) fn stop_event(s: &mut CsState, scope: Scope) -> Option<serde_json::Va
 
 pub(crate) fn apply_post_send(
     s: &mut CsState,
-    name: &str,
+    _name: &str,
     scope: Scope,
     started_tx: Option<&str>,
-    response: &serde_json::Value,
+    _response: &serde_json::Value,
 ) {
-    if name == "BootNotification" {
-        s.heartbeat_interval_secs = boot_interval(response);
-    }
     if let Some(tx_id) = started_tx
         && let Some(c) = scope.evse.and_then(|e| s.connector_mut_by_evse(e))
         && c.transaction_id.as_deref() == Some(tx_id)
@@ -771,20 +781,6 @@ mod tests {
     fn ut_stop_event_none_when_idle() {
         let mut s = state_with(&[1]);
         assert!(stop_event(&mut s, Scope::evse(1, None)).is_none());
-    }
-
-    #[test]
-    /// OC-R-060 — the heartbeat cadence is taken from the BootNotification response's interval.
-    fn ut_apply_post_send_boot_sets_heartbeat_interval() {
-        let mut s = state_with(&[1]);
-        apply_post_send(
-            &mut s,
-            "BootNotification",
-            Scope::CS,
-            None,
-            &serde_json::json!({ "interval": 90 }),
-        );
-        assert_eq!(s.heartbeat_interval_secs, Some(90));
     }
 
     #[test]

@@ -746,6 +746,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: Default::default(),
         };
         ServerView::<V1_6>::new(spec, String::new(), OcppDeviceConfig::default())
@@ -766,6 +767,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: Default::default(),
         };
         let view = ServerView::<V1_6>::new(spec, device_path, OcppDeviceConfig::default());
@@ -1292,6 +1294,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: Default::default(),
         };
         let view = ServerView::<V1_6>::new(spec, String::new(), OcppDeviceConfig::default());

@@ -734,6 +734,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: Default::default(),
         };
         let mut device = OcppDeviceConfig::default();

@@ -14,8 +14,8 @@ use tokio::sync::mpsc;
 use ferrowl_ocpp::cs::{Client, ClientBuilder, Command, Config, CsActionHandler};
 use ferrowl_ocpp::{Error, Version};
 
-use crate::module::ocpp::client::view::ClientVersion;
-use crate::module::ocpp::config::device::OcppDeviceConfig;
+use crate::module::ocpp::client::view::{ClientState, ClientVersion};
+use crate::module::ocpp::config::device::{ConnectorRef, OcppDeviceConfig};
 use crate::module::ocpp::config::session::OcppSpec;
 use crate::module::ocpp::scope::Scope;
 use crate::module::ocpp::wire_log::{encode_action_or_log, encode_response_or_log};
@@ -28,12 +28,6 @@ pub const TICKS_PER_SEC: u32 = 10;
 /// Fallback heartbeat cadence (seconds) used until the CSMS supplies one in its BootNotification
 /// response (or when it sends `0`).
 pub const DEFAULT_HEARTBEAT_SECS: u64 = 30;
-
-/// Extract the heartbeat cadence from a BootNotification response. The CSMS dictates the interval;
-/// an absent or zero value yields `None`, so the caller falls back to [`DEFAULT_HEARTBEAT_SECS`].
-pub fn boot_interval(response: &Value) -> Option<u64> {
-    response["interval"].as_u64().filter(|&i| i > 0)
-}
 
 /// Direction of a recorded OCPP message relative to this charging station.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,17 +477,67 @@ impl<V: Version> OcppSender<V> {
 /// (`ClientView::send_payload`) and an accepted remote-start (`spawn_remote_transaction_start`,
 /// OC-R-070). It also follows every stop message the view sends. Best-effort: `send_scoped` already
 /// records a failure into the message log; there is no separate diagnostic log write here.
+///
+/// A 2.x transaction starts on the EVSE's first connector (OC-E-102), so the status of that
+/// connector is reported.
 pub(crate) async fn send_status_notification<V: ClientVersion>(
     sender: OcppSender<V>,
     state: &Arc<parking_lot::RwLock<V::Cs>>,
     scope: Scope,
 ) -> Result<Value, Error> {
+    let target = if scope.evse.is_some() {
+        Scope {
+            connector: None,
+            ..scope
+        }
+    } else {
+        scope
+    };
     let payload = {
         let s = state.read();
-        V::state_payload(&s, "StatusNotification", scope)
+        V::state_payload(&s, "StatusNotification", target)
     };
     let action = V::decode_call("StatusNotification", payload).map_err(Error::from)?;
     sender.send_scoped(action, scope).await
+}
+
+/// OC-R-224 — one `StatusNotification` per connector, sent after an `Accepted` boot. Best effort: a
+/// failed send is in the message log and does not stop the rest.
+pub(crate) async fn send_connector_statuses<V: ClientVersion>(
+    sender: OcppSender<V>,
+    state: &Arc<parking_lot::RwLock<V::Cs>>,
+) {
+    let connectors: Vec<ConnectorRef> = {
+        let s = state.read();
+        (0..s.connector_count())
+            .map(|i| V::connector_ref(&s, i))
+            .collect()
+    };
+    for connector in connectors {
+        // Built right before the send: the connector can change while an earlier status is
+        // awaiting its answer.
+        let target = {
+            let s = state.read();
+            (0..s.connector_count())
+                .find(|&i| V::connector_ref(&s, i) == connector)
+                .map(|i| {
+                    let address = Scope {
+                        evse: connector.evse,
+                        connector: Some(connector.connector),
+                    };
+                    (
+                        V::scope_of(&s, i),
+                        V::state_payload(&s, "StatusNotification", address),
+                    )
+                })
+        };
+        let Some((scope, payload)) = target else {
+            continue;
+        };
+        if let Ok(action) = V::decode_call("StatusNotification", payload) {
+            let _ = sender.clone().send_scoped(action, scope).await;
+        }
+    }
 }
 
 /// A transaction-stop message still to be sent, for the connector that held the transaction.
@@ -752,6 +796,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(200),
             reconnect,
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         }
     }
@@ -812,6 +857,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(200),
             reconnect: None,
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
 
@@ -856,6 +902,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(200),
             reconnect: None, // defaults to true (OC-R-048)
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
 
@@ -915,6 +962,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(200),
             reconnect: None, // defaults to true (OC-R-048)
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
 
@@ -977,6 +1025,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(200),
             reconnect: Some(false),
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
 
@@ -1028,6 +1077,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(200),
             reconnect: Some(true),
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
 
@@ -1061,23 +1111,6 @@ mod tests {
         );
 
         let _ = backend.stop().await;
-    }
-
-    #[test]
-    /// OC-R-060 — the CS heartbeat cadence uses the interval the CSMS returned in its BootNotification response.
-    fn boot_interval_prefers_csms_value() {
-        let resp =
-            json!({ "currentTime": "2026-01-01T00:00:00Z", "interval": 120, "status": "Accepted" });
-        assert_eq!(boot_interval(&resp), Some(120));
-    }
-
-    #[test]
-    /// OC-R-060 — the heartbeat cadence falls back to 30 s when the CSMS interval is absent or zero.
-    fn boot_interval_falls_back_on_zero_or_absent() {
-        // Zero is treated as "unset" so the caller uses DEFAULT_HEARTBEAT_SECS.
-        assert_eq!(boot_interval(&json!({ "interval": 0 })), None);
-        // Missing field.
-        assert_eq!(boot_interval(&json!({ "status": "Accepted" })), None);
     }
 
     /// No-op log sink for the loopback test below (mirrors `ferrowl-ocpp/tests/ws_loopback_v16.rs`).
@@ -1166,6 +1199,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(2000),
             reconnect: Some(true),
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
 
@@ -1320,6 +1354,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(200),
             reconnect: Some(true),
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
         let log = test_log();
@@ -1367,6 +1402,34 @@ mod tests {
         );
         let _ = backend.stop().await;
         drop(socket);
+    }
+
+    #[tokio::test]
+    /// OC-R-122 — the `StatusNotification` coupled to a 2.x transaction start reports the EVSE's
+    /// first connector, the one the transaction starts on
+    async fn ut_transaction_start_status_reports_the_first_connector() {
+        use crate::module::ocpp::client::v2_0_1::state::CsState;
+
+        let mut cs = CsState::default();
+        cs.connectors.clear();
+        assert!(cs.add_connector(1, 1));
+        assert!(cs.add_connector(1, 2));
+        cs.connectors[0].status = "Occupied".into();
+        let state = Arc::new(parking_lot::RwLock::new(cs));
+        let messages: Messages = Arc::new(RwLock::new(Vec::new()));
+
+        let result = send_status_notification(
+            OcppSender::<ferrowl_ocpp::V2_0_1>::detached(messages.clone()),
+            &state,
+            Scope::evse(1, Some(2)),
+        )
+        .await;
+        assert!(result.is_err());
+
+        let recorded = messages.read().await;
+        assert_eq!(recorded[0].payload["connectorId"], 1);
+        assert_eq!(recorded[0].payload["connectorStatus"], "Occupied");
+        assert_eq!(recorded[0].scope, Scope::evse(1, Some(2)));
     }
 
     #[tokio::test]

@@ -1,12 +1,13 @@
 //! OCPP 1.6 charging-station state, split by level. [`CsState`] holds the charging-station-wide
 //! data (boot identity, the configuration-key store answering GetConfiguration / mutated by
-//! ChangeConfiguration, the latest CSMS reservation, the heartbeat cadence) plus a list of
+//! ChangeConfiguration, the latest CSMS reservation, the registration) plus a list of
 //! [`ConnectorState`]s — one per connector multiplexed over the single websocket. Each connector
 //! carries its own metering (fed into MeterValues), status and transaction. Shared (behind a
 //! `parking_lot::RwLock`) between the view, the inbound handler, and the Lua sim.
 
 use crate::module::ocpp::client::backend::rfc3339_now;
 pub use crate::module::ocpp::client::config::ConfigKey;
+use crate::module::ocpp::client::registration::Registration;
 
 /// One connector's live state (metering, status, transaction) for OCPP 1.6.
 pub struct ConnectorState {
@@ -91,9 +92,7 @@ pub struct CsState {
     /// reservationId of that CS-level reservation, used to match its CancelReservation.
     pub reservation_id: Option<i64>,
     pub config: Vec<ConfigKey>,
-    /// Heartbeat cadence (seconds) the CSMS returned in its last BootNotification response. `None`
-    /// until a BootNotification round-trips; the view falls back to a built-in default.
-    pub heartbeat_interval_secs: Option<u64>,
+    pub registration: Registration,
     /// Connectors multiplexed over the single websocket. Always at least one.
     pub connectors: Vec<ConnectorState>,
 }
@@ -116,7 +115,7 @@ impl Default for CsState {
             meter_type: String::new(),
             reserved_rfid: None,
             reservation_id: None,
-            heartbeat_interval_secs: None,
+            registration: Registration::default(),
             // Common OCPP 1.6 standard configuration keys (§9.1) with sensible defaults and
             // spec-accurate read-only flags.
             config: vec![
@@ -197,7 +196,8 @@ impl CsState {
         true
     }
 
-    /// Rows for the CS-level state table (boot identity + the latest reservation).
+    /// Rows for the CS-level state table (boot identity, the latest reservation and the
+    /// registration status).
     pub fn cs_rows(&self) -> Vec<NvRow> {
         let nv = |name: &str, value: String| NvRow {
             name: name.to_string(),
@@ -220,6 +220,7 @@ impl CsState {
                 self.reservation_id
                     .map_or_else(|| "—".to_string(), |id| id.to_string()),
             ),
+            nv("Registration Status", self.registration.label().to_string()),
             nv("ICCID", self.iccid.clone()),
             nv("IMSI", self.imsi.clone()),
             nv("Meter Serial Number", self.meter_serial_number.clone()),
@@ -244,6 +245,7 @@ impl CsState {
                 Some(id) => Vt::Int(id as i128),
                 None => Vt::Nil,
             },
+            "Registration Status" => Vt::String(self.registration.label().to_string()),
             _ => return None,
         })
     }

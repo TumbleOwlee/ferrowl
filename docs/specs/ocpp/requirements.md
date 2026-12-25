@@ -242,6 +242,8 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-155** — Skip-Verify On hides both the client-role Root Store toggle and the shared CA list (OC-R-125) per OC-R-111.
 
+**OC-R-228** — The setup dialog's client role offers an `Auto Boot` toggle with `On` and `Off` for the automatic boot (OC-R-227), hidden for the server role.
+
 ### Setup dialog — TLS selector and Basic Auth
 
 **OC-R-127** — The dialog presents TLS through a single three-way selector, Off / TLS / mTLS, shown for both roles and applying to the instance's own role, with no "security level" or profile selection. The selector maps one-to-one onto the role's policy variant (Off → `None`, TLS → `Tls`, mTLS → `Mutual`), each variant contributing exactly its payload (OC-R-110, OC-R-111, OC-R-113, OC-R-116, OC-R-125).
@@ -356,11 +358,27 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-059** — A defined subset of CS-originated actions is *state-driven*: request built entirely from observed state, sent without a dialog. All others send through a dialog.
 
-**OC-R-060** — While connected, the CS sends Heartbeat automatically at the cadence the CSMS returned in its BootNotification response, falling back to 30 s when absent or zero, never faster than 1 s.
+**OC-R-060** — While connected, and unless held back (OC-R-220), the CS sends Heartbeat automatically at the cadence the CSMS returned in its latest `Accepted` BootNotification response, falling back to 30 s when absent or zero, never faster than 1 s.
 
-**OC-R-061** — While connected, the CS sends MeterValues automatically about every 5 s per connector with a live transaction; none when no transaction is live.
+**OC-R-061** — While connected, and unless held back (OC-R-220), the CS sends MeterValues automatically about every 5 s per connector with a live transaction; none when no transaction is live.
 
 **OC-R-062** — Losing the connection halts all automatic transmission and resets the heartbeat cadence counter.
+
+**OC-R-221** — With the automatic boot on (OC-R-227), the CS, which is the charging station a client simulates, sends one `BootNotification` after each successful connection, reconnects included, in 1.6, 2.0.1 and 2.1.
+
+**OC-R-222** — With the automatic boot on (OC-R-227), a `BootNotification` answer of `Pending` or `Rejected` makes the CS send the next `BootNotification` after the interval the answer carries, or after 30 s when that interval is absent or 0.
+
+**OC-R-223** — While the registration status (OC-R-225) is `Accepted`, the CS sends no further automatic `BootNotification` on that connection.
+
+**OC-R-224** — With the automatic boot on (OC-R-227), a `BootNotification` answer of `Accepted` makes the CS send one `StatusNotification` per connector with that connector's current status.
+
+**OC-R-225** — The CS's registration status is the status of the latest `BootNotification` answer on the current connection, whether the CS, an operator or a script sent the request.
+
+**OC-R-229** — The CS's registration status (OC-R-225) is `None` while the client is disconnected or the current connection has no `BootNotification` answer yet.
+
+**OC-R-226** — The client view shows the registration status (OC-R-225) at charge-point level under the label `Registration Status`, which is also the field name for `C_OCPP` `Get` (SC-R-085).
+
+**OC-R-220** — With the automatic boot on (OC-R-227), the CS holds back automatic Heartbeat and MeterValues while the registration status (OC-R-225) is not `Accepted`.
 
 **OC-R-198** — In 2.0.1 and 2.1, each connector carries a charging state, one of `Charging`, `EVConnected`, `SuspendedEV`, `SuspendedEVSE`, `Idle`, which the operator sets like the connector's status.
 
@@ -471,6 +489,10 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 **OC-R-141** — Each of the four 1.6 optional identity fields (OC-R-104) is seeded on load as OC-R-140, overriding built-in defaults only when the field is present.
 
 **OC-R-142** — Each of the four 1.6 optional identity fields (OC-R-104) that is empty is omitted from `BootNotification` entirely; valued, it is included under its wire name (`iccid`, `imsi`, `meterSerialNumber`, `meterType`).
+
+**OC-R-227** — A client device config carries the switch `auto_boot` for the automatic boot, on when the key is missing.
+
+**OC-R-219** — With the automatic boot off (OC-R-227), the CS sends no `BootNotification` by itself.
 
 ### Start, stop and restart
 

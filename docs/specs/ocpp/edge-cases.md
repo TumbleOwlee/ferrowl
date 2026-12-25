@@ -125,7 +125,7 @@
 | **OC-E-075** | Configuration write to a read-only key | rejected |
 | **OC-E-076** | Configuration write to an unknown key | **creates** it as writable |
 | **OC-E-077** | Configuration read naming unknown keys | known ones returned; unknown listed as unknown |
-| **OC-E-078** | BootNotification response with interval `0` or none | treated as unset: 30 s heartbeat |
+| **OC-E-078** | `Accepted` BootNotification response with interval `0` or none | treated as unset: 30 s heartbeat |
 | **OC-E-079** | Heartbeat interval below 1 s | clamped to 1 s |
 | **OC-E-083** | 1.6 ICCID/IMSI/meter serial/meter type left empty | omitted from `BootNotification` entirely, not sent as an empty string (wire field requires length ≥ 1 when present) |
 | **OC-E-098** | 2.x charging state set while the client is disconnected | the value is kept and nothing is sent. A send attempted while offline fails as any offline send does (OC-R-201) |
@@ -138,6 +138,14 @@
 | **OC-E-105** | Connection drops after a remote stop or reset but before the stop message is sent | the transaction stays cleared, and the message is neither queued nor resent (OC-R-210, OC-R-211). |
 | **OC-E-106** | CSMS rejects a transmitted transaction-stop message or never answers it | the `StatusNotification` still follows, with the connector's current status (OC-R-215). |
 | **OC-E-107** | Connector removed after a remote stop or reset ended its transaction, before its `StatusNotification` is sent | the stop message is still sent, the `StatusNotification` is skipped (OC-R-215). |
+| **OC-E-108** | An automatic `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | the CS sends the next one 30 s after the failure (OC-R-222) |
+| **OC-E-109** | An operator's or a script's `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | it does not move the time of the next automatic one (OC-R-222) |
+| **OC-E-110** | `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | the registration status stays unchanged (OC-R-225) |
+| **OC-E-111** | `C_OCPP` `Set` of `Registration Status` | raises the error for a field that is not settable, and the status stays unchanged (OC-R-226) |
+| **OC-E-112** | A client is created in the setup dialog from an existing device config file | it takes `auto_boot` from the file, and the `Auto Boot` toggle has no effect (OC-R-228) |
+| **OC-E-113** | 2.x EVSE with several connectors, `BootNotification` answered `Accepted` | each connector gets its own `StatusNotification` with its own connector id and status (OC-R-224) |
+| **OC-E-114** | `StatusNotification` or `MeterValues` sent through `C_OCPP` `Connector(id)` on a 2.x EVSE with several connectors | reports the connector with that connector id, not the EVSE's first connector |
+| **OC-E-115** | While the client is connected, a remote stop, a reset, an operator or a script ends a transaction while the registration status (OC-R-225) is not `Accepted` | the stop message and its `StatusNotification` are transmitted, because only automatic Heartbeat and MeterValues are held back (OC-R-210, OC-R-211, OC-R-215, OC-R-220) |
 
 ---
 

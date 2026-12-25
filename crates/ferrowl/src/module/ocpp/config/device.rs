@@ -136,6 +136,10 @@ pub struct OcppDeviceConfig {
     /// (OC-R-083). `None` falls back to the default (on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect: Option<bool>,
+    /// Send `BootNotification` automatically after each connection (OC-R-221). `None` = on.
+    /// Ignored for the server role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_boot: Option<bool>,
     /// Lua simulation scripts of either role. An enabled script runs each sim cycle, or on its
     /// own period with an interval trigger.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -223,6 +227,7 @@ impl OcppDeviceConfig {
             role: spec.role,
             timeout_ms: spec.timeout_ms,
             reconnect: spec.reconnect,
+            auto_boot: spec.auto_boot,
             scripts,
             script_interval: default_script_interval(),
             log_file: None,
@@ -278,6 +283,7 @@ mod tests {
             role: OcppRole::Client,
             timeout_ms: Some(5000),
             reconnect: Some(false),
+            auto_boot: Some(false),
             scripts: vec![ScriptDef {
                 trigger: None,
                 name: "boot".into(),
@@ -356,6 +362,7 @@ mod tests {
             role: OcppRole::Client,
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             scripts: Vec::new(),
             script_interval: 1.0,
             log_file: Some("/tmp/x.log".into()),
@@ -662,7 +669,8 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-081 — the device config carries the module's Lua scripts (not the session entry).
+    /// OC-R-081, OC-R-227 — the device config carries the module's Lua scripts (not the session
+    /// entry) and takes the automatic boot switch from the spec.
     fn ut_from_spec_carries_scripts() {
         let spec = OcppSpec {
             name: "cs-1".into(),
@@ -674,6 +682,7 @@ mod tests {
             path: String::new(),
             timeout_ms: Some(1000),
             reconnect: Some(false),
+            auto_boot: Some(false),
             security: OcppSecurityConfig::default(),
         };
         let scripts = vec![ScriptDef {
@@ -687,6 +696,7 @@ mod tests {
         assert_eq!(cfg.role, OcppRole::Server);
         assert_eq!(cfg.timeout_ms, Some(1000));
         assert_eq!(cfg.reconnect, Some(false));
+        assert_eq!(cfg.auto_boot, Some(false));
         assert_eq!(cfg.scripts, scripts);
         assert_eq!(cfg.version, None);
     }
@@ -702,6 +712,39 @@ mod tests {
         });
         let cfg: OcppDeviceConfig = serde_json::from_value(json).expect("old-style config parses");
         assert_eq!(cfg.reconnect, None);
+    }
+
+    #[test]
+    /// OC-R-227 — a device config without `auto_boot` loads with the switch unset, which means on.
+    fn ut_device_config_loads_without_auto_boot_field() {
+        let json = serde_json::json!({
+            "ocpp_version": "1.6",
+            "role": "client",
+        });
+        let cfg: OcppDeviceConfig = serde_json::from_value(json).expect("old-style config parses");
+        assert_eq!(cfg.auto_boot, None);
+    }
+
+    #[test]
+    /// OC-R-227 — `auto_boot` round-trips through TOML and JSON, and an unset switch is not
+    /// written.
+    fn ut_device_config_auto_boot_round_trips() {
+        let cfg = OcppDeviceConfig {
+            auto_boot: Some(false),
+            ..Default::default()
+        };
+        let dir = reserve_temp_dir("ferrowl_ocpp_device");
+        for (ty, ext) in [(FileType::Toml, "toml"), (FileType::Json, "json")] {
+            let path = dir.join(format!("auto_boot.{ext}"));
+            let path = path.to_str().unwrap();
+            Converter::save(&cfg, path, ty).expect("save");
+            let back: OcppDeviceConfig = Converter::load(path, ty).expect("load");
+            assert_eq!(cfg, back);
+
+            Converter::save(&OcppDeviceConfig::default(), path, ty).expect("save");
+            let text = std::fs::read_to_string(path).expect("read");
+            assert!(!text.contains("auto_boot"), "got: {text}");
+        }
     }
 
     #[test]

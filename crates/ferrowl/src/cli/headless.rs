@@ -1043,6 +1043,63 @@ mod tests {
     }
 
     #[tokio::test]
+    /// OC-R-221, OC-R-224 — a headless station registers with the CSMS without a script or an
+    /// operator: one `BootNotification`, then one `StatusNotification` per connector.
+    async fn it_run_registers_the_station() {
+        use crate::convert::{Converter, FileType};
+        use crate::module::ocpp::config::device::{ConnectorRef, OcppDeviceConfig};
+        use crate::module::ocpp::config::session::OcppRole;
+
+        let dir = reserve_temp_dir("ferrowl_cl_ocpp");
+        let device = |file: &str, config: OcppDeviceConfig| {
+            let path = dir.join(file).to_str().unwrap().to_string();
+            Converter::save(&config, &path, FileType::Toml).unwrap();
+            path
+        };
+        let csms = device(
+            "csms.toml",
+            OcppDeviceConfig {
+                role: OcppRole::Server,
+                ..Default::default()
+            },
+        );
+        let station = device(
+            "cs.toml",
+            OcppDeviceConfig {
+                role: OcppRole::Client,
+                connectors: [1, 2]
+                    .map(|connector| ConnectorRef {
+                        evse: None,
+                        connector,
+                    })
+                    .to_vec(),
+                ..Default::default()
+            },
+        );
+        let port = reserve_tcp_port().release();
+        let log_file = dir.join("run.log").to_str().unwrap().to_string();
+        let mut args = empty_run_args(Vec::new());
+        args.ocpp = vec![
+            format!("name=csms,device={csms},port={port}"),
+            format!("name=cs,device={station},port={port}"),
+        ];
+        args.duration = Some(3);
+        args.log_file = Some(log_file.clone());
+
+        assert_eq!(run(&args).await, 0);
+        let contents = std::fs::read_to_string(&log_file).unwrap();
+        let sent = |name: &str| {
+            let request = format!("-> {name} ");
+            contents
+                .lines()
+                .filter(|l| l.contains(" cs | ") && l.contains(&request))
+                .count()
+        };
+        assert_eq!(sent("BootNotification"), 1, "{contents}");
+        assert_eq!(sent("StatusNotification"), 2, "{contents}");
+    }
+
+    #[tokio::test]
     /// CL-R-024 — a --duration run exits cleanly once the deadline is reached.
     /// CL-R-032 — such a run, with no exit-code-2 condition, returns exit code 0.
     async fn ut_run_duration_deadline_exits_zero() {

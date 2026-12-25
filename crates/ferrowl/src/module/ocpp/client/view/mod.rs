@@ -47,6 +47,7 @@ use crate::module::ocpp::client::backend::{
 };
 use crate::module::ocpp::client::config::{ConfigEditDialog, ConfigKey};
 use crate::module::ocpp::client::lua_sim::{ClientFields, OcppSimHandle, ScopedActionQueue};
+use crate::module::ocpp::client::registration::Registration;
 use crate::module::ocpp::config::device::{ConnectorRef, OcppDeviceConfig};
 use crate::module::ocpp::config::session::{OcppRole, OcppSpec};
 use crate::module::ocpp::lock::{HasState, with_state, with_state_mut};
@@ -63,7 +64,7 @@ pub use render::{choice, number, text_input};
 // --- Version trait ---------------------------------------------------------
 
 /// The shared charging-station state surface the generic client view needs: a list of connectors,
-/// the CS-level identity/config store, and the heartbeat cadence. Each version's `CsState`
+/// the CS-level identity/config store, and the registration. Each version's `CsState`
 /// implements this; the version-specific operations stay on [`ClientVersion`].
 pub trait ClientState: ClientFields + Default + Send + Sync + 'static {
     /// Number of connectors (always ≥ 1).
@@ -86,8 +87,10 @@ pub trait ClientState: ClientFields + Default + Send + Sync + 'static {
     fn config(&self) -> &[ConfigKey];
     /// The config/variable store (mutable).
     fn config_mut(&mut self) -> &mut Vec<ConfigKey>;
-    /// The heartbeat cadence (seconds) from the last BootNotification response, if any.
-    fn heartbeat_interval_secs(&self) -> Option<u64>;
+    /// The registration with the CSMS.
+    fn registration(&self) -> &Registration;
+    /// The registration with the CSMS (mutable).
+    fn registration_mut(&mut self) -> &mut Registration;
 }
 
 /// One row of a state table (decoupled from the per-version `NvRow` so the generic view owns its
@@ -204,8 +207,8 @@ pub trait ClientVersion: Version + Sized + 'static {
         None
     }
 
-    /// Apply a successful response's side-effects (1.6 transaction bookkeeping + heartbeat cadence;
-    /// 2.0.1 confirms the eagerly-minted tx + sets heartbeat cadence).
+    /// Apply a successful response's side-effects (1.6 transaction bookkeeping; 2.0.1 confirms the
+    /// eagerly-minted tx).
     fn apply_post_send(
         s: &mut Self::Cs,
         name: &str,
@@ -314,8 +317,9 @@ pub enum EditField {
 }
 
 impl EditField {
-    /// Map a CS-level state-table row (see `CsState::cs_rows`). Reserved RFID (row 4) and
-    /// Reservation ID (row 5) are read-only. Rows 6-9 (OC-R-104) exist only on 1.6's state table;
+    /// Map a CS-level state-table row (see `CsState::cs_rows`). Reserved RFID (row 4),
+    /// Reservation ID (row 5) and Registration Status (row 6) are read-only. Rows 7-10 (OC-R-104)
+    /// exist only on 1.6's state table;
     /// 2.0.1/2.1 never render that many CS-level rows, so those indices are never queried there.
     pub fn from_cs_row(row: usize) -> Option<EditField> {
         Some(match row {
@@ -323,10 +327,10 @@ impl EditField {
             1 => EditField::Vendor,
             2 => EditField::FirmwareVersion,
             3 => EditField::SerialNumber,
-            6 => EditField::Iccid,
-            7 => EditField::Imsi,
-            8 => EditField::MeterSerialNumber,
-            9 => EditField::MeterType,
+            7 => EditField::Iccid,
+            8 => EditField::Imsi,
+            9 => EditField::MeterSerialNumber,
+            10 => EditField::MeterType,
             _ => return None,
         })
     }
@@ -908,6 +912,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: Default::default(),
         };
         ClientView::<V>::new(spec, String::new(), OcppDeviceConfig::default())
@@ -928,6 +933,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: Default::default(),
         };
         let view = ClientView::<V1_6>::new(spec, device_path, OcppDeviceConfig::default());
@@ -1020,9 +1026,10 @@ mod tests {
     }
 
     /// The CS state-table row order and `EditField::from_cs_row` must stay in lockstep (shared
-    /// across versions; the only unmapped rows are the read-only reservation readouts).
+    /// across versions; the only unmapped rows are the read-only reservation and registration readouts).
     fn assert_cs_rows_align(rows: &[NvRowData]) {
-        const READONLY_CS_ROWS: &[&str] = &["Reserved RFID", "Reservation ID"];
+        const READONLY_CS_ROWS: &[&str] =
+            &["Reserved RFID", "Reservation ID", "Registration Status"];
         for (i, row) in rows.iter().enumerate() {
             match EditField::from_cs_row(i) {
                 Some(f) => assert_eq!(f.label(), row.name, "row {i} label mismatch"),
@@ -1105,10 +1112,10 @@ mod tests {
             ModuleView::handle_events(&mut v, KeyModifiers::NONE, KeyCode::Char(c));
         }
 
-        // Tab from Name to HeaderNameInput: ConfigPath, Version, Role, Reconnect, Ip, Port,
-        // Path, then HeaderNameInput — 8 hops (ws/client dialog, headers table hidden while
+        // Tab from Name to HeaderNameInput: ConfigPath, Version, Role, Reconnect, AutoBoot, Ip,
+        // Port, Path, then HeaderNameInput — 9 hops (ws/client dialog, headers table hidden while
         // empty; Protocol is a derived read-only display, not in the focus cycle, OC-R-127).
-        for _ in 0..8 {
+        for _ in 0..9 {
             ModuleView::handle_events(&mut v, KeyModifiers::NONE, KeyCode::Tab);
         }
         for c in "X-Tenant".chars() {
@@ -1582,6 +1589,7 @@ mod tests {
             path: "/ocpp/cp7".into(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: Default::default(),
         };
         let view = ClientView::<V1_6>::new(spec, String::new(), OcppDeviceConfig::default());

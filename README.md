@@ -594,6 +594,7 @@ version = "0.4.4"        # ferrowl version, stamped on save
 ocpp_version = "1.6"     # or "2.0.1" or "2.1"
 role = "client"          # client = charging station, server = management system
 timeout_ms = 30000       # awaited-reply timeout
+auto_boot = true         # client only: send BootNotification after each connection (default)
 
 [[scripts]]
 name = "ramp"
@@ -850,6 +851,8 @@ The module has a flat surface plus role-specific scope accessors:
   scoped to one station or one of its connectors.
 
 `Get`/`Set` read and write the addressed scope's state by name. `name` is the label the view's state table shows, verbatim and case-sensitive (e.g. `"Session Energy"` on a client connector, `"SessionEnergy"` in the CSMS view). A name the scope does not show raises an unknown-field error.
+
+On the client, `C_OCPP:Get("Registration Status")` returns `"None"`, `"Accepted"`, `"Pending"` or `"Rejected"`, and the field is read-only.
 
 ```
 Method:   C_OCPP:Get(name)
