@@ -1554,7 +1554,8 @@ mod tests {
     }
 
     #[tokio::test]
-    /// OC-R-224 — no status follows with the automatic boot off, or for `Pending` or `Rejected`.
+    /// OC-R-224, OC-R-225 — the answer's status is taken, and none of the statuses follows with the
+    /// automatic boot off, or for `Pending` or `Rejected`.
     async fn ut_boot_answer_sends_no_status() {
         for (auto_boot, status) in [(false, "Accepted"), (true, "Pending"), (true, "Rejected")] {
             let (known, label, sent) =
