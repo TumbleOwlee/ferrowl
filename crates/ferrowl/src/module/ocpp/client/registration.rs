@@ -35,6 +35,11 @@ impl BootAnswer {
     }
 }
 
+use std::time::{Duration, Instant};
+
+/// Wait before the next automatic boot when the CSMS gives none (OC-R-211, OC-E-108).
+const BOOT_RETRY_SECS: u64 = 30;
+
 #[derive(Debug, Default)]
 pub struct Registration {
     /// Counts the ended connections. A Call sent while a dial is in flight goes out on the
@@ -42,18 +47,23 @@ pub struct Registration {
     connection: u64,
     status: Option<RegistrationStatus>,
     heartbeat_secs: Option<u64>,
+    /// `None` with a status other than `Accepted` means a boot is in flight, or none is wanted
+    /// while disconnected.
+    next_boot: Option<Instant>,
 }
 
 impl Registration {
-    /// Status `None`. Keeps the heartbeat cadence.
-    pub fn connected(&mut self) {
+    /// Status `None` and a boot due at `now`. Keeps the heartbeat cadence.
+    pub fn connected(&mut self, now: Instant) {
         self.status = None;
+        self.next_boot = Some(now);
     }
 
-    /// Status `None`. An answer to a boot sent before this no longer counts.
+    /// Status `None` and no boot due. An answer to a boot sent before this no longer counts.
     pub fn disconnected(&mut self) {
         self.connection = self.connection.wrapping_add(1);
         self.status = None;
+        self.next_boot = None;
     }
 
     pub fn connection(&self) -> u64 {
@@ -76,7 +86,7 @@ impl Registration {
 
     /// Takes the answer to a boot sent on `connection`. Returns whether the answer is `Accepted`
     /// and belongs to the current connection.
-    pub fn answered(&mut self, connection: u64, answer: BootAnswer) -> bool {
+    pub fn answered(&mut self, connection: u64, answer: BootAnswer, now: Instant) -> bool {
         if connection != self.connection {
             return false;
         }
@@ -84,8 +94,29 @@ impl Registration {
         let accepted = answer.status == RegistrationStatus::Accepted;
         if accepted {
             self.heartbeat_secs = answer.interval_secs;
+            self.next_boot = None;
+        } else {
+            let wait = answer.interval_secs.unwrap_or(BOOT_RETRY_SECS);
+            self.next_boot = now.checked_add(Duration::from_secs(wait));
         }
         accepted
+    }
+
+    /// Whether an automatic boot is due at `now`. A due boot is reported once.
+    pub fn take_due_boot(&mut self, now: Instant) -> bool {
+        let due = self.next_boot.is_some_and(|at| at <= now);
+        if due {
+            self.next_boot = None;
+        }
+        due
+    }
+
+    /// An automatic boot sent on `connection` got no usable answer.
+    pub fn boot_failed(&mut self, connection: u64, now: Instant) {
+        let accepted = self.status == Some(RegistrationStatus::Accepted);
+        if connection == self.connection && self.next_boot.is_none() && !accepted {
+            self.next_boot = now.checked_add(Duration::from_secs(BOOT_RETRY_SECS));
+        }
     }
 }
 
@@ -140,17 +171,33 @@ mod tests {
     fn ut_registration_follows_latest_answer() {
         let mut r = Registration::default();
         assert_eq!(r.label(), "None");
-        r.connected();
-        r.answered(r.connection(), answer(RegistrationStatus::Accepted, None));
+        r.connected(Instant::now());
+        r.answered(
+            r.connection(),
+            answer(RegistrationStatus::Accepted, None),
+            Instant::now(),
+        );
         assert_eq!(r.label(), "Accepted");
-        r.answered(r.connection(), answer(RegistrationStatus::Pending, None));
+        r.answered(
+            r.connection(),
+            answer(RegistrationStatus::Pending, None),
+            Instant::now(),
+        );
         assert_eq!(r.label(), "Pending");
-        r.answered(r.connection(), answer(RegistrationStatus::Rejected, None));
+        r.answered(
+            r.connection(),
+            answer(RegistrationStatus::Rejected, None),
+            Instant::now(),
+        );
         assert_eq!(r.label(), "Rejected");
         r.disconnected();
         assert_eq!(r.label(), "None");
-        r.answered(r.connection(), answer(RegistrationStatus::Accepted, None));
-        r.connected();
+        r.answered(
+            r.connection(),
+            answer(RegistrationStatus::Accepted, None),
+            Instant::now(),
+        );
+        r.connected(Instant::now());
         assert_eq!(r.label(), "None");
     }
 
@@ -158,11 +205,15 @@ mod tests {
     /// OC-R-214 — an answer to a boot sent on an earlier connection does not set the status.
     fn ut_answer_of_an_earlier_connection_is_ignored() {
         let mut r = Registration::default();
-        r.connected();
+        r.connected(Instant::now());
         let old = r.connection();
         r.disconnected();
-        r.connected();
-        assert!(!r.answered(old, answer(RegistrationStatus::Accepted, Some(90))));
+        r.connected(Instant::now());
+        assert!(!r.answered(
+            old,
+            answer(RegistrationStatus::Accepted, Some(90)),
+            Instant::now()
+        ));
         assert_eq!(r.label(), "None");
         assert_eq!(r.heartbeat_secs(), None);
     }
@@ -172,22 +223,136 @@ mod tests {
     fn ut_only_accepted_sets_the_cadence() {
         use RegistrationStatus::{Accepted, Pending, Rejected};
         let mut r = Registration::default();
-        r.connected();
+        r.connected(Instant::now());
         let c = r.connection();
-        assert!(r.answered(c, answer(Accepted, Some(90))));
+        assert!(r.answered(c, answer(Accepted, Some(90)), Instant::now()));
         assert_eq!(r.heartbeat_secs(), Some(90));
         for other in [
             answer(Pending, Some(5)),
             answer(Rejected, Some(7)),
             answer(Pending, None),
         ] {
-            assert!(!r.answered(c, other));
+            assert!(!r.answered(c, other, Instant::now()));
             assert_eq!(r.heartbeat_secs(), Some(90));
         }
-        assert!(r.answered(c, answer(Accepted, None)));
+        assert!(r.answered(c, answer(Accepted, None), Instant::now()));
         assert_eq!(r.heartbeat_secs(), None);
-        r.answered(c, answer(Accepted, Some(90)));
-        r.connected();
+        r.answered(c, answer(Accepted, Some(90)), Instant::now());
+        r.connected(Instant::now());
         assert_eq!(r.heartbeat_secs(), Some(90));
+    }
+
+    fn secs(base: Instant, secs: u64) -> Instant {
+        base + Duration::from_secs(secs)
+    }
+
+    #[test]
+    /// OC-R-210, OC-R-212 — one boot is due after a connect, none after it was taken or accepted,
+    /// and none without a connection.
+    fn ut_boot_is_due_once_per_connection() {
+        let t = Instant::now();
+        let mut r = Registration::default();
+        assert!(!r.take_due_boot(t));
+        r.connected(t);
+        assert!(r.take_due_boot(t));
+        assert!(!r.take_due_boot(secs(t, 3600)));
+        r.connected(t);
+        r.answered(
+            r.connection(),
+            answer(RegistrationStatus::Accepted, Some(5)),
+            t,
+        );
+        assert!(!r.take_due_boot(secs(t, 3600)));
+        r.disconnected();
+        r.connected(t);
+        assert!(r.take_due_boot(t));
+        r.connected(t);
+        r.disconnected();
+        assert!(!r.take_due_boot(secs(t, 3600)));
+    }
+
+    #[test]
+    /// OC-R-211 — after `Pending` or `Rejected` the next boot is due after the answer's interval,
+    /// or after 30 s without one.
+    fn ut_deferred_boot_waits_for_the_interval() {
+        use RegistrationStatus::{Pending, Rejected};
+        let t = Instant::now();
+        for status in [Pending, Rejected] {
+            for (interval, wait) in [(Some(5), 5), (None, 30)] {
+                let mut r = Registration::default();
+                r.connected(t);
+                assert!(r.take_due_boot(t));
+                r.answered(r.connection(), answer(status, interval), t);
+                assert!(!r.take_due_boot(secs(t, wait - 1)));
+                assert!(r.take_due_boot(secs(t, wait)));
+            }
+        }
+    }
+
+    #[test]
+    /// OC-E-103, OC-E-108 — a failed automatic boot is due again after 30 s and leaves the status.
+    fn ut_failed_boot_is_due_after_30_s() {
+        let t = Instant::now();
+        for (first, label) in [
+            (None, "None"),
+            (Some(RegistrationStatus::Pending), "Pending"),
+        ] {
+            let mut r = Registration::default();
+            r.connected(t);
+            if let Some(status) = first {
+                r.answered(r.connection(), answer(status, Some(1)), t);
+            }
+            assert!(r.take_due_boot(secs(t, 1)));
+            r.boot_failed(r.connection(), t);
+            assert_eq!(r.label(), label);
+            assert!(!r.take_due_boot(secs(t, 29)));
+            assert!(r.take_due_boot(secs(t, 30)));
+        }
+    }
+
+    #[test]
+    /// OC-R-212 — a late failure sets no boot time after `Accepted` or for an earlier connection,
+    /// and does not move a boot time already set.
+    fn ut_boot_failure_respects_a_newer_answer() {
+        let t = Instant::now();
+        let mut r = Registration::default();
+        r.connected(t);
+        assert!(r.take_due_boot(t));
+        r.answered(
+            r.connection(),
+            answer(RegistrationStatus::Accepted, None),
+            t,
+        );
+        r.boot_failed(r.connection(), t);
+        assert!(!r.take_due_boot(secs(t, 3600)));
+
+        let old = r.connection();
+        r.disconnected();
+        r.connected(t);
+        assert!(r.take_due_boot(t));
+        r.boot_failed(old, t);
+        assert!(!r.take_due_boot(secs(t, 3600)));
+
+        r.answered(
+            r.connection(),
+            answer(RegistrationStatus::Pending, Some(5)),
+            t,
+        );
+        r.boot_failed(r.connection(), t);
+        assert!(r.take_due_boot(secs(t, 5)));
+    }
+
+    #[test]
+    fn ut_huge_interval_does_not_panic() {
+        let t = Instant::now();
+        let mut r = Registration::default();
+        r.connected(t);
+        assert!(r.take_due_boot(t));
+        r.answered(
+            r.connection(),
+            answer(RegistrationStatus::Pending, Some(u64::MAX)),
+            t,
+        );
+        assert!(!r.take_due_boot(secs(t, 3600)));
     }
 }

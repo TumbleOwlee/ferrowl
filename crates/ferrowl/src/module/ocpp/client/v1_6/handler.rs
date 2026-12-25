@@ -8,6 +8,7 @@
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use parking_lot::RwLock;
 
@@ -465,7 +466,7 @@ impl CsActionHandler<V1_6> for CsStateHandler {
         let online = self.online.clone();
         let state = self.state.clone();
         async move {
-            state.write().registration.connected();
+            state.write().registration.connected(Instant::now());
             online.store(true, Ordering::Relaxed);
         }
     }

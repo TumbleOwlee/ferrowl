@@ -586,7 +586,7 @@ mod tests {
     }
 
     fn accept<S: ClientState>(s: &mut S) {
-        s.registration_mut().connected();
+        s.registration_mut().connected(std::time::Instant::now());
         let connection = s.registration().connection();
         s.registration_mut().answered(
             connection,
@@ -594,6 +594,7 @@ mod tests {
                 status: RegistrationStatus::Accepted,
                 interval_secs: None,
             },
+            std::time::Instant::now(),
         );
     }
 
