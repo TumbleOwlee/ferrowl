@@ -3,6 +3,7 @@
 //! 2.0.1) supplying the version seams.
 
 pub mod backend;
+pub mod charging;
 pub mod config;
 pub mod handler;
 pub mod lua_sim;

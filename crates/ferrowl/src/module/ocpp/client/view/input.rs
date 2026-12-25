@@ -511,18 +511,16 @@ mod tests {
         for key in ["ConnectorId", "Rfid", "Status"] {
             let label = client_label(key);
             assert!(
-                c16.connector(1).unwrap().get_field(label).is_some(),
+                c16.conn_field(c16.connector(1).unwrap(), label).is_some(),
                 "{label}"
             );
             assert!(
-                c201.connector(1).unwrap().get_field(label).is_some(),
+                c201.conn_field(c201.connector(1).unwrap(), label).is_some(),
                 "{label}"
             );
         }
         assert!(
-            c201.connector(1)
-                .unwrap()
-                .get_field(client_label("EvseId"))
+            c201.conn_field(c201.connector(1).unwrap(), client_label("EvseId"))
                 .is_some()
         );
     }

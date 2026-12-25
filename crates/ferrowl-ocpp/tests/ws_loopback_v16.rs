@@ -1619,3 +1619,91 @@ async fn it_station_connect_and_disconnect_lines() {
     .await;
     server.terminate().await.expect("server terminate failed");
 }
+
+/// Records whether any Call arrived.
+struct SeenCs {
+    called: Arc<AtomicBool>,
+}
+
+impl CsActionHandler<V1_6> for SeenCs {
+    async fn handle_call(&self, _action: Action16) -> Result<Response16, CallError> {
+        self.called.store(true, Ordering::SeqCst);
+        Err(CallError::new(CallErrorCode::NotImplemented, "unsupported"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// OC-E-070 — a `ClearChargingProfile` with an unknown purpose is answered with CallError
+/// `FormationViolation` and never reaches the handler, so nothing is cleared.
+async fn it_unknown_clear_purpose_is_formation_violation() {
+    within(TEST_LIMIT, async {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let guard = ferrowl_test_support::reserve_tcp_port();
+        let url = format!("ws://127.0.0.1:{}/ocpp/CS001", guard.port());
+        let listener = guard.into_listener();
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+
+        let called = Arc::new(AtomicBool::new(false));
+        let config = cs::Config {
+            extra_headers: Vec::new(),
+            url,
+            reconnect: true,
+            timeout_ms: 2000,
+            basic_auth: None,
+            tls: Default::default(),
+        };
+        let builder = cs::ClientBuilder::<V1_6>::new(
+            Arc::new(tokio::sync::RwLock::new(config)),
+            ferrowl_ocpp::new_self_signed_cache(),
+        );
+        let client = builder.spawn(
+            SeenCs {
+                called: called.clone(),
+            },
+            sink(),
+            sink(),
+        );
+        let csms = async {
+            let (stream, _) = listener.accept().await.expect("accept");
+            // The client refuses a server that does not echo the subprotocol. The callback's
+            // signature is tungstenite's. Remove the allow once its error response is small
+            // enough for clippy or is boxed.
+            #[allow(clippy::result_large_err)]
+            let answer_protocol = |_: &Request, mut response: Response| {
+                response
+                    .headers_mut()
+                    .insert("Sec-WebSocket-Protocol", "ocpp1.6".parse().unwrap());
+                Ok(response)
+            };
+            tokio_tungstenite::accept_hdr_async(stream, answer_protocol)
+                .await
+                .expect("websocket accept")
+        };
+        let (client, mut ws) = tokio::join!(client, csms);
+        let client = client.expect("client failed to connect");
+
+        ws.send(Message::text(
+            "[2, \"p1\", \"ClearChargingProfile\", {\"chargingProfilePurpose\": \"Nonsense\"}]",
+        ))
+        .await
+        .expect("send failed");
+        let reply = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("no reply")
+            .expect("stream closed")
+            .expect("ws error");
+        let v: serde_json::Value =
+            serde_json::from_str(reply.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(v[0], 4, "expected a CallError");
+        assert_eq!(v[1], "p1");
+        assert_eq!(v[2], "FormationViolation");
+        assert!(!called.load(Ordering::SeqCst));
+
+        client.terminate().await.expect("terminate");
+    })
+    .await;
+}

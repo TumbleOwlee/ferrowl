@@ -15,6 +15,7 @@ use ferrowl_ocpp::{Action16, V1_6};
 
 use crate::module::ocpp::action_dialog::ActionSpec;
 use crate::module::ocpp::client::backend::{Messages, OcppSender, rfc3339_now};
+use crate::module::ocpp::client::charging::ClearCriteria;
 use crate::module::ocpp::client::config::ConfigKey;
 use crate::module::ocpp::client::registration::Registration;
 use crate::module::ocpp::client::v1_6::handler::CsStateHandler;
@@ -55,7 +56,15 @@ impl ClientState for CsState {
         self.connectors.clear();
     }
     fn remove_connector_at(&mut self, idx: usize) {
-        self.connectors.remove(idx);
+        let mut removed = self.connectors.remove(idx);
+        removed.end_tx(&mut self.profiles);
+        let id = removed.connector_id;
+        if id != 0 && !self.connectors.iter().any(|c| c.connector_id == id) {
+            self.profiles.clear(&ClearCriteria {
+                target_id: Some(id),
+                ..Default::default()
+            });
+        }
     }
     fn connector_position(&self, connector_id: i64) -> Option<usize> {
         self.connectors
@@ -63,7 +72,9 @@ impl ClientState for CsState {
             .position(|c| c.connector_id == connector_id)
     }
     fn conn_get_field(&self, idx: usize, name: &str) -> Option<ValueType> {
-        self.connectors.get(idx).and_then(|c| c.get_field(name))
+        self.connectors
+            .get(idx)
+            .and_then(|c| self.conn_field(c, name))
     }
     fn cs_get_field_named(&self, name: &str) -> Option<ValueType> {
         self.cs_get_field(name)
@@ -79,8 +90,9 @@ impl ClientState for CsState {
             .collect()
     }
     fn conn_state_rows(&self, idx: usize) -> Vec<NvRowData> {
+        let now_ms = crate::time::now_unix_ms() as i64;
         self.connectors.get(idx).map_or_default(|c| {
-            c.rows()
+            c.rows(&self.limits(c, now_ms))
                 .into_iter()
                 .map(|r| NvRowData {
                     name: r.name,
@@ -89,6 +101,9 @@ impl ClientState for CsState {
                 })
                 .collect()
         })
+    }
+    fn discard_charging_profiles(&mut self) {
+        self.profiles.clear(&ClearCriteria::default());
     }
     fn config(&self) -> &[ConfigKey] {
         &self.config
@@ -380,15 +395,21 @@ impl ClientVersion for V1_6 {
             .and_then(|id| s.connectors.iter().position(|c| c.connector_id == id))
             .or((!s.connectors.is_empty()).then_some(0));
         let Some(i) = idx else { return };
-        let c = &mut s.connectors[i];
+        let CsState {
+            connectors,
+            profiles,
+            ..
+        } = s;
+        let c = &mut connectors[i];
         match name {
             "StartTransaction" => {
+                c.end_tx(profiles);
                 c.transaction_id = response["transactionId"].as_i64();
                 c.status = "Charging".to_string();
                 c.session_energy = 0.0;
             }
             "StopTransaction" => {
-                c.end_tx();
+                c.end_tx(profiles);
             }
             _ => {}
         }
@@ -414,6 +435,8 @@ impl ClientVersion for V1_6 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::module::ocpp::client::charging::{Assignment, ChargingProfile, Limit, ProfileStore};
+    use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType as Purpose;
 
     /// A 1.6 CS with the given connector ids (no default connectors).
     fn state_with(ids: &[i64]) -> CsState {
@@ -594,24 +617,100 @@ mod tests {
         assert_eq!(s.connectors[0].status, "Charging");
     }
 
+    /// A profile with the given ID that is valid from time 0 on. Connector 1's transaction 42
+    /// owns it when `purpose` is `TxProfile`.
+    fn profile(id: i64, purpose: Purpose, connector: i64) -> ChargingProfile {
+        ChargingProfile {
+            id,
+            assignment: Assignment::resolve(
+                purpose,
+                connector,
+                None,
+                &[(connector, "42".to_string())],
+            )
+            .expect("assignable"),
+            stack_level: 0,
+            start_ms: 0,
+            duration_s: None,
+            valid_from_ms: None,
+            valid_to_ms: None,
+            limit: Limit {
+                value: 16.0,
+                unit: Default::default(),
+            },
+        }
+    }
+
+    fn store(profiles: &[ChargingProfile]) -> ProfileStore {
+        let mut store = ProfileStore::default();
+        for p in profiles {
+            store.install(p.clone());
+        }
+        store
+    }
+
+    fn post_send(s: &mut CsState, name: &str, response: serde_json::Value) {
+        <V1_6 as ClientVersion>::apply_post_send(s, name, Scope::connector(1), None, &response);
+    }
+
     #[test]
-    /// OC-R-072 — StopTransaction clears the transaction and its tx-scoped limit, returning to
-    /// available.
+    /// OC-R-072 — StopTransaction clears the transaction and removes its `TxProfile` profiles,
+    /// returning to available.
     fn ut_apply_post_send_stop_transaction() {
+        let default = profile(2, Purpose::TxDefaultProfile, 1);
         let mut s = state_with(&[1]);
         s.connectors[0].transaction_id = Some(42);
-        s.connectors[0].limit = Some(16.0);
         s.connectors[0].status = "Charging".to_string();
-        <V1_6 as ClientVersion>::apply_post_send(
-            &mut s,
-            "StopTransaction",
-            Scope::connector(1),
-            None,
-            &serde_json::json!({}),
-        );
+        s.profiles = store(&[profile(1, Purpose::TxProfile, 1), default.clone()]);
+        post_send(&mut s, "StopTransaction", serde_json::json!({}));
         assert_eq!(s.connectors[0].transaction_id, None);
-        assert_eq!(s.connectors[0].limit, None);
         assert_eq!(s.connectors[0].status, "Available");
+        assert_eq!(s.profiles, store(&[default]));
+    }
+
+    #[test]
+    /// OC-E-139 — a transaction started over a running one removes the older `TxProfile` profiles.
+    fn ut_new_transaction_drops_the_older_tx_profiles() {
+        let default = profile(2, Purpose::TxDefaultProfile, 1);
+        let mut s = state_with(&[1]);
+        s.connectors[0].transaction_id = Some(42);
+        s.profiles = store(&[profile(1, Purpose::TxProfile, 1), default.clone()]);
+        post_send(
+            &mut s,
+            "StartTransaction",
+            serde_json::json!({ "transactionId": 43 }),
+        );
+        assert_eq!(s.connectors[0].transaction_id, Some(43));
+        assert_eq!(s.profiles, store(&[default]));
+    }
+
+    #[test]
+    /// OC-E-137 — a removed connector takes its profiles along, those for connector 0 stay.
+    fn ut_removed_connector_takes_its_profiles_along() {
+        let station = profile(3, Purpose::ChargingStationMaxProfile, 0);
+        let other = profile(4, Purpose::TxDefaultProfile, 2);
+        let mut s = state_with(&[1, 2]);
+        s.connectors[0].transaction_id = Some(42);
+        s.profiles = store(&[
+            profile(1, Purpose::TxProfile, 1),
+            profile(2, Purpose::TxDefaultProfile, 1),
+            station.clone(),
+            other.clone(),
+        ]);
+        s.remove_connector_at(0);
+        assert_eq!(s.profiles, store(&[station, other]));
+    }
+
+    #[test]
+    /// OC-E-137 — while another connector has the ID, only the removed one's `TxProfile` goes.
+    fn ut_removed_connector_with_a_shared_id_drops_only_its_tx_profiles() {
+        let default = profile(2, Purpose::TxDefaultProfile, 1);
+        let mut s = state_with(&[1, 2]);
+        s.connectors[0].transaction_id = Some(42);
+        s.connectors[1].connector_id = 1;
+        s.profiles = store(&[profile(1, Purpose::TxProfile, 1), default.clone()]);
+        s.remove_connector_at(0);
+        assert_eq!(s.profiles, store(&[default]));
     }
 
     #[test]

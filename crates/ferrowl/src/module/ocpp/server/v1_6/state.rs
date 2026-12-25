@@ -514,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-067 — an accepted charging profile is mirrored into the targeted connector under the field matching its purpose.
+    /// OC-R-265 — an accepted charging profile is mirrored into the targeted connector under the field matching its purpose.
     fn ut_apply_outbound_mirrors_accepted_profile_by_purpose() {
         let mut s = ConnectorState::default();
         let profile = |purpose: &str, limit: f64| {
@@ -553,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-072 — ending a transaction clears only the transaction-scoped limit; the default and maximum limits persist.
+    /// OC-R-266 — ending a transaction clears only the transaction-scoped limit; the default and maximum limits persist.
     fn ut_limit_fields_are_readonly_and_stop_clears_only_tx() {
         let mut s = ConnectorState::default();
         // The mirror fields reject writes via the Lua/edit path.

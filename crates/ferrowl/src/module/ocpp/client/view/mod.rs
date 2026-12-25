@@ -71,6 +71,8 @@ pub trait ClientState: ClientFields + Default + Send + Sync + 'static {
     fn connector_count(&self) -> usize;
     /// Remove all connectors (re-seeded from device config).
     fn clear_connectors(&mut self);
+    /// Clears the store with default criteria (module stopped or restarted).
+    fn discard_charging_profiles(&mut self);
     /// Remove the connector at list index `idx`.
     fn remove_connector_at(&mut self, idx: usize);
     /// The list index of the connector with `connector_id`.
@@ -998,6 +1000,7 @@ mod tests {
         "Default Charge Limit",
         "Max Charge Limit",
         "External Charge Limit",
+        "Effective Charge Limit",
         "Reserved RFID",
         "Reservation ID",
     ];
@@ -1005,9 +1008,10 @@ mod tests {
     /// The connector state-table row order and `V::conn_edit_field` must stay in lockstep, with the
     /// only unmapped rows being the read-only ones in [`READONLY_CONN_ROWS`].
     #[test]
+    /// OC-R-258, OC-R-262 — the limit rows have no edit field, so the operator cannot change them.
     fn edit_field_conn_rows_align_v1_6() {
         use crate::module::ocpp::client::v1_6::state::ConnectorState;
-        let rows = ConnectorState::new(1).rows();
+        let rows = ConnectorState::new(1).rows(&Default::default());
         for (i, row) in rows.iter().enumerate() {
             match V1_6::conn_edit_field(i) {
                 Some(f) => assert_eq!(f.label(), row.name, "row {i} label mismatch"),
@@ -1022,9 +1026,10 @@ mod tests {
     }
 
     #[test]
+    /// OC-R-258, OC-R-262 — the limit rows have no edit field, so the operator cannot change them.
     fn edit_field_conn_rows_align_v2_0_1() {
         use crate::module::ocpp::client::v2_0_1::state::ConnectorState;
-        let rows = ConnectorState::new(1, 1).rows();
+        let rows = ConnectorState::new(1, 1).rows(&Default::default());
         for (i, row) in rows.iter().enumerate() {
             match V2_0_1::conn_edit_field(i) {
                 Some(f) => assert_eq!(f.label(), row.name, "row {i} label mismatch"),

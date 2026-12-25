@@ -171,10 +171,16 @@ mod tests {
     use super::*;
     use crate::module::ocpp::client::backend::OcppMessage;
     use crate::module::ocpp::client::backend::testing::{Calls, Fault, start_csms};
+    use crate::module::ocpp::client::charging::{
+        Assignment, ChargingProfile, ConnectorLimits, Limit, ProfileStore,
+    };
     use crate::module::ocpp::client::trigger::TriggeredMessage;
     use crate::module::ocpp::client::v2_0_1::state::{ChargingState, CsState};
+    use crate::module::ocpp::client::v2_common::{rollback_tx, start_event};
     use crate::module::ocpp::client::view::ClientVersion;
     use crate::module::ocpp::scope::Scope;
+    use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType;
+    use ferrowl_ocpp::v2_1::enumerations::charging_rate_unit::ChargingRateUnitEnumType;
     use ferrowl_ocpp::{V2_0_1, V2_1, Version};
     use serde_json::json;
     use std::sync::Arc;
@@ -704,14 +710,15 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-068 — clearing charging profiles erases the per-purpose limit(s) on the targeted EVSE.
+    /// OC-R-068, OC-E-071 — clearing charging profiles without a criterion removes them all.
     fn ut_clear_profile_and_unlock_by_evse() {
         let mut s = two_evses();
-        s.connector_mut_by_evse(1).unwrap().limit = Some(16.0);
         s.connector_mut_by_evse(1).unwrap().status = "Unavailable".to_string();
-        let h = handler_with(s);
+        let h = handler_with::<V2_0_1>(s);
+        install(&h, set_profile(1, 1, "TxDefaultProfile", 0, 16.0));
+        assert_eq!(limits(&h, 1).default, amps(16.0));
         drive::<V2_0_1>(&h, "ClearChargingProfile", json!({}));
-        assert!(h.state.read().connector_by_evse(1).unwrap().limit.is_none());
+        assert_eq!(h.state.read().profiles, ProfileStore::default());
         drive::<V2_0_1>(
             &h,
             "UnlockConnector",
@@ -876,26 +883,416 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-067 — an accepted charging profile applies its limit to the field matching its purpose.
+    /// OC-R-254 — each limit of a connector comes from the profile of its purpose.
     fn ut_set_charging_profile_applies_by_purpose() {
-        let h = handler_with(two_evses());
-        responded::<V2_0_1>(
-            &h,
-            "SetChargingProfile",
-            json!({
-                "evseId": 1,
-                "chargingProfile": {
-                    "id": 1, "stackLevel": 1, "chargingProfilePurpose": "TxDefaultProfile",
-                    "chargingProfileKind": "Absolute",
-                    "chargingSchedule": [{ "id": 1, "chargingRateUnit": "A",
-                        "chargingSchedulePeriod": [{ "startPeriod": 0, "limit": 12.0 }] }]
-                }
-            }),
-        );
-        assert_eq!(
-            h.state.read().connector_by_evse(1).unwrap().default_limit,
-            Some(12.0)
-        );
+        fn check<V: Inbound>() {
+            let h = handler_with::<V>(live_two_evses());
+            install(&h, set_profile(1, 1, "TxProfile", 0, 16.0));
+            install(&h, set_profile(2, 1, "TxDefaultProfile", 1, 12.0));
+            install(&h, set_profile(3, 1, "ChargingStationMaxProfile", 0, 32.0));
+            install(
+                &h,
+                set_profile(4, 1, "ChargingStationExternalConstraints", 0, 25.0),
+            );
+            let got = limits(&h, 1);
+            assert_eq!(got.tx, amps(16.0));
+            assert_eq!(got.default, amps(12.0));
+            assert_eq!(got.max, amps(32.0));
+            assert_eq!(got.external, amps(25.0));
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    /// A SetChargingProfile wire payload with a limit in A, valid for both 2.x versions.
+    fn set_profile(id: i64, evse: i64, purpose: &str, stack: i64, limit: f64) -> serde_json::Value {
+        json!({
+            "evseId": evse,
+            "chargingProfile": {
+                "id": id,
+                "stackLevel": stack,
+                "chargingProfilePurpose": purpose,
+                "chargingProfileKind": "Absolute",
+                "chargingSchedule": [{
+                    "id": 1,
+                    "chargingRateUnit": "A",
+                    "chargingSchedulePeriod": [{ "startPeriod": 0, "limit": limit }],
+                }],
+            },
+        })
+    }
+
+    /// `payload` with a fixed `startSchedule`, so that two installations store the same profile.
+    fn dated(mut payload: serde_json::Value) -> serde_json::Value {
+        payload["chargingProfile"]["chargingSchedule"][0]["startSchedule"] =
+            json!("2020-01-01T00:00:00Z");
+        payload
+    }
+
+    /// `two_evses` with transaction `tx-1` on EVSE 1.
+    fn live_two_evses() -> CsState {
+        let mut s = two_evses();
+        s.connector_mut_by_evse(1).unwrap().transaction_id = Some("tx-1".into());
+        s
+    }
+
+    /// The store that accepting exactly these payloads gives.
+    fn store_of<V: Inbound>(payloads: &[serde_json::Value]) -> ProfileStore {
+        let h = handler_with::<V>(live_two_evses());
+        for payload in payloads {
+            install(&h, payload.clone());
+        }
+        let store = h.state.read().profiles.clone();
+        store
+    }
+
+    fn status<V: Inbound>(
+        h: &CsStateHandler<V>,
+        name: &str,
+        payload: serde_json::Value,
+    ) -> serde_json::Value {
+        responded::<V>(h, name, payload).0["status"].clone()
+    }
+
+    fn install<V: Inbound>(h: &CsStateHandler<V>, payload: serde_json::Value) {
+        assert_eq!(status(h, "SetChargingProfile", payload), "Accepted");
+    }
+
+    fn clear<V: Inbound>(h: &CsStateHandler<V>, payload: serde_json::Value) -> serde_json::Value {
+        status(h, "ClearChargingProfile", payload)
+    }
+
+    fn now_ms() -> i64 {
+        crate::time::now_unix_ms() as i64
+    }
+
+    fn limits<V: Version>(h: &CsStateHandler<V>, evse: i64) -> ConnectorLimits {
+        let st = h.state.read();
+        st.limits(
+            st.connector_by_evse(evse).expect("connector exists"),
+            now_ms(),
+        )
+    }
+
+    fn amps(value: f64) -> Option<Limit> {
+        Some(Limit {
+            value,
+            unit: ChargingRateUnitEnumType::A,
+        })
+    }
+
+    #[test]
+    /// OC-R-256 — a profile for an EVSE applies to each of its connectors and to no other EVSE.
+    fn ut_profile_for_evse_applies_to_all_its_connectors() {
+        fn check<V: Inbound>() {
+            let mut s = two_evses();
+            s.connectors.clear();
+            s.add_connector(1, 1);
+            s.add_connector(1, 2);
+            s.add_connector(2, 3);
+            let h = handler_with::<V>(s);
+            install(&h, set_profile(1, 1, "TxDefaultProfile", 0, 16.0));
+            let st = h.state.read();
+            let got: Vec<_> = st
+                .connectors
+                .iter()
+                .map(|c| st.limits(c, now_ms()).default)
+                .collect();
+            assert_eq!(got, [amps(16.0), amps(16.0), None]);
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    #[test]
+    /// OC-E-136 — `PriorityCharging` and `LocalGeneration` are stored but shown in no limit.
+    fn ut_v21_other_purposes_are_stored_but_not_shown() {
+        for purpose in ["PriorityCharging", "LocalGeneration"] {
+            let h = handler_with::<V2_1>(two_evses());
+            install(&h, set_profile(1, 1, purpose, 0, 16.0));
+            assert_ne!(h.state.read().profiles, ProfileStore::default());
+            assert_eq!(limits(&h, 1), ConnectorLimits::default());
+        }
+    }
+
+    #[test]
+    /// OC-E-140 — a `TxProfile` for a start the CSMS has not confirmed is accepted and goes when
+    /// the start fails.
+    fn ut_tx_profile_before_confirmed_start() {
+        fn check<V: Inbound>() {
+            let h = handler_with::<V>(two_evses());
+            let scope = Scope::evse(1, None);
+            let event = start_event(&mut h.state.write(), scope);
+            let tx = event["transactionInfo"]["transactionId"]
+                .as_str()
+                .expect("started")
+                .to_string();
+            install(&h, set_profile(1, 1, "TxProfile", 0, 16.0));
+            assert_eq!(limits(&h, 1).tx, amps(16.0));
+            rollback_tx(&mut h.state.write(), scope, Some(&tx));
+            assert_eq!(h.state.read().profiles, ProfileStore::default());
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    #[test]
+    /// OC-R-255 — a maximum profile for EVSE 0 shows on every connector.
+    fn ut_scenario_profile_for_the_whole_station() {
+        fn check<V: Inbound>() {
+            let h = handler_with::<V>(two_evses());
+            install(&h, set_profile(1, 0, "ChargingStationMaxProfile", 0, 10.0));
+            assert_eq!(limits(&h, 1).max, amps(10.0));
+            assert_eq!(limits(&h, 2).max, amps(10.0));
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    #[test]
+    /// OC-R-072, OC-R-258, OC-R-259 — the effective limit is the `TxProfile` one during the
+    /// transaction and the default one after it.
+    fn ut_scenario_effective_limit_follows_the_transaction() {
+        fn check<V: Inbound>() {
+            let h = handler_with::<V>(live_two_evses());
+            install(&h, set_profile(1, 1, "TxDefaultProfile", 0, 6.0));
+            install(&h, set_profile(2, 1, "TxProfile", 0, 16.0));
+            install(&h, set_profile(3, 1, "ChargingStationMaxProfile", 0, 20.0));
+            assert_eq!(limits(&h, 1).effective, amps(16.0));
+            drive::<V>(
+                &h,
+                "RequestStopTransaction",
+                json!({ "transactionId": "tx-1" }),
+            );
+            let got = limits(&h, 1);
+            assert_eq!(got.effective, amps(6.0));
+            assert_eq!(got.tx, None);
+            assert_eq!(got.default, amps(6.0));
+            assert_eq!(got.max, amps(20.0));
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    #[test]
+    /// OC-R-250 — every field of an accepted profile is stored, the time of receipt as the start
+    /// when `startSchedule` is absent.
+    fn ut_set_charging_profile_stores_every_field() {
+        fn check<V: Inbound>() {
+            let mut payload = set_profile(7, 2, "TxDefaultProfile", 2, 16.5);
+            let profile = &mut payload["chargingProfile"];
+            profile["validFrom"] = json!("2030-01-01T00:00:00Z");
+            profile["validTo"] = json!("2031-01-01T00:00:00Z");
+            profile["chargingSchedule"][0]["duration"] = json!(60);
+            profile["chargingSchedule"][0]["chargingRateUnit"] = json!("W");
+            let expected = |start_ms| {
+                let mut store = ProfileStore::default();
+                store.install(ChargingProfile {
+                    id: 7,
+                    assignment: Assignment::General {
+                        purpose: ChargingProfilePurposeEnumType::TxDefaultProfile,
+                        id: 2,
+                    },
+                    stack_level: 2,
+                    start_ms,
+                    duration_s: Some(60),
+                    valid_from_ms: Some(1_893_456_000_000),
+                    valid_to_ms: Some(1_924_992_000_000),
+                    limit: Limit {
+                        value: 16.5,
+                        unit: ChargingRateUnitEnumType::W,
+                    },
+                });
+                store
+            };
+
+            let h = handler_with::<V>(two_evses());
+            let before = now_ms();
+            install(&h, payload.clone());
+            let after = now_ms();
+            let stored = h.state.read().profiles.clone();
+            assert!(
+                (before..=after).any(|ms| expected(ms) == stored),
+                "{stored:?}"
+            );
+
+            payload["chargingProfile"]["chargingSchedule"][0]["startSchedule"] =
+                json!("2030-06-01T00:00:00Z");
+            install(&h, payload);
+            assert_eq!(h.state.read().profiles, expected(1_906_502_400_000));
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    #[test]
+    /// OC-R-261 — a `TxProfile` is rejected without a running transaction, with another
+    /// transaction ID and for EVSE 0.
+    fn ut_tx_profile_without_fitting_transaction_is_rejected() {
+        fn check<V: Inbound>() {
+            let with_tx = |evse, tx: &str| {
+                let mut payload = set_profile(1, evse, "TxProfile", 0, 16.0);
+                payload["chargingProfile"]["transactionId"] = json!(tx);
+                payload
+            };
+            for (state, payload) in [
+                (two_evses(), set_profile(1, 1, "TxProfile", 0, 16.0)),
+                (live_two_evses(), with_tx(1, "tx-7")),
+                (live_two_evses(), with_tx(0, "tx-1")),
+            ] {
+                let h = handler_with::<V>(state);
+                assert_eq!(status(&h, "SetChargingProfile", payload), "Rejected");
+                assert_eq!(h.state.read().profiles, ProfileStore::default());
+            }
+            let h = handler_with::<V>(live_two_evses());
+            install(&h, with_tx(1, "tx-1"));
+            assert_eq!(limits(&h, 1).tx, amps(16.0));
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    #[test]
+    /// OC-R-264 — clearing answers `Accepted` when it removed a profile, else `Unknown`.
+    fn ut_clear_answers_accepted_or_unknown() {
+        fn check<V: Inbound>() {
+            let h = handler_with::<V>(two_evses());
+            assert_eq!(clear(&h, json!({})), "Unknown");
+            install(&h, set_profile(1, 1, "TxDefaultProfile", 0, 16.0));
+            assert_eq!(clear(&h, json!({ "chargingProfileId": 9 })), "Unknown");
+            assert_eq!(clear(&h, json!({ "chargingProfileId": 1 })), "Accepted");
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    #[test]
+    /// OC-R-068, OC-R-264 — only the profiles that match every given criterion are removed.
+    fn ut_clear_matches_id_target_purpose_and_level() {
+        fn check<V: Inbound>() {
+            let all = [
+                dated(set_profile(1, 1, "TxDefaultProfile", 0, 1.0)),
+                dated(set_profile(2, 1, "TxDefaultProfile", 1, 2.0)),
+                dated(set_profile(3, 1, "ChargingStationMaxProfile", 0, 3.0)),
+                dated(set_profile(4, 2, "TxDefaultProfile", 0, 4.0)),
+            ];
+            let h = handler_with::<V>(two_evses());
+            for payload in &all {
+                install(&h, payload.clone());
+            }
+            let stored = |keep: &[usize]| {
+                let payloads: Vec<_> = keep.iter().map(|i| all[*i].clone()).collect();
+                store_of::<V>(&payloads)
+            };
+
+            let other_evse = json!({ "chargingProfileId": 1,
+                "chargingProfileCriteria": { "evseId": 2 } });
+            assert_eq!(clear(&h, other_evse), "Unknown");
+            assert_eq!(h.state.read().profiles, stored(&[0, 1, 2, 3]));
+            let every = json!({ "chargingProfileId": 1, "chargingProfileCriteria": {
+                "evseId": 1, "chargingProfilePurpose": "TxDefaultProfile", "stackLevel": 0 } });
+            assert_eq!(clear(&h, every), "Accepted");
+            assert_eq!(h.state.read().profiles, stored(&[1, 2, 3]));
+            let evse = json!({ "chargingProfileCriteria": { "evseId": 2 } });
+            assert_eq!(clear(&h, evse), "Accepted");
+            assert_eq!(h.state.read().profiles, stored(&[1, 2]));
+            let max = json!({ "chargingProfileCriteria": {
+                "chargingProfilePurpose": "ChargingStationMaxProfile" } });
+            assert_eq!(clear(&h, max), "Accepted");
+            assert_eq!(h.state.read().profiles, stored(&[1]));
+            let level = json!({ "chargingProfileCriteria": { "stackLevel": 1 } });
+            assert_eq!(clear(&h, level), "Accepted");
+            assert_eq!(h.state.read().profiles, ProfileStore::default());
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    #[test]
+    /// OC-E-134 — clearing EVSE 0 keeps the profiles of single EVSEs.
+    fn ut_clear_for_evse_zero_keeps_specific_profiles() {
+        fn check<V: Inbound>() {
+            let specific = dated(set_profile(2, 1, "TxDefaultProfile", 0, 16.0));
+            let h = handler_with::<V>(two_evses());
+            install(&h, set_profile(1, 0, "TxDefaultProfile", 0, 6.0));
+            install(&h, specific.clone());
+            let zero = json!({ "chargingProfileCriteria": { "evseId": 0 } });
+            assert_eq!(clear(&h, zero), "Accepted");
+            assert_eq!(limits(&h, 1).default, amps(16.0));
+            assert_eq!(h.state.read().profiles, store_of::<V>(&[specific]));
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    #[test]
+    /// OC-E-069 — a 2.1 period without a limit is accepted and replaces nothing, not even the
+    /// profile with its ID.
+    fn ut_profile_without_limit_keeps_the_stored_one() {
+        let stored = dated(set_profile(1, 1, "TxDefaultProfile", 0, 16.0));
+        let h = handler_with::<V2_1>(two_evses());
+        install(&h, stored.clone());
+        let mut empty = set_profile(1, 1, "TxDefaultProfile", 0, 6.0);
+        empty["chargingProfile"]["chargingSchedule"][0]["chargingSchedulePeriod"] =
+            json!([{ "startPeriod": 0 }]);
+        install(&h, empty);
+        assert_eq!(limits(&h, 1).default, amps(16.0));
+        assert_eq!(h.state.read().profiles, store_of::<V2_1>(&[stored]));
+    }
+
+    #[test]
+    /// OC-E-071 — a clear request without any criterion removes every stored profile.
+    fn ut_clear_without_criteria_removes_everything() {
+        fn check<V: Inbound>() {
+            let h = handler_with::<V>(live_two_evses());
+            install(&h, set_profile(1, 1, "TxProfile", 0, 16.0));
+            install(&h, set_profile(2, 2, "TxDefaultProfile", 0, 10.0));
+            install(&h, set_profile(3, 0, "ChargingStationMaxProfile", 0, 32.0));
+            assert_eq!(limits(&h, 1).max, amps(32.0));
+            assert_eq!(clear(&h, json!({})), "Accepted");
+            assert_eq!(h.state.read().profiles, ProfileStore::default());
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    #[test]
+    /// OC-E-133 — a `TxProfile` without a transaction ID belongs to the transaction of the first
+    /// connector of the EVSE that has one.
+    fn ut_tx_profile_without_transaction_id_uses_the_running_one() {
+        fn check<V: Inbound>() {
+            let mut s = two_evses();
+            s.connectors.clear();
+            s.add_connector(1, 1);
+            s.add_connector(1, 2);
+            s.connectors[0].transaction_id = Some("tx-a".into());
+            s.connectors[1].transaction_id = Some("tx-b".into());
+            let h = handler_with::<V>(s);
+            install(&h, set_profile(1, 1, "TxProfile", 0, 16.0));
+            drive::<V>(
+                &h,
+                "RequestStopTransaction",
+                json!({ "transactionId": "tx-b" }),
+            );
+            assert_eq!(limits(&h, 1).tx, amps(16.0));
+            drive::<V>(
+                &h,
+                "RequestStopTransaction",
+                json!({ "transactionId": "tx-a" }),
+            );
+            assert_eq!(h.state.read().profiles, ProfileStore::default());
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    #[test]
+    /// OC-E-070 — a clear request with an unknown purpose does not decode in either version.
+    fn ut_unknown_clear_purpose_does_not_decode() {
+        let payload =
+            json!({ "chargingProfileCriteria": { "chargingProfilePurpose": "Nonsense" } });
+        assert!(V2_0_1::decode_call("ClearChargingProfile", payload.clone()).is_err());
+        assert!(V2_1::decode_call("ClearChargingProfile", payload).is_err());
     }
 
     #[test]
@@ -1295,7 +1692,22 @@ mod tests {
             c.seq_no = 3;
             if live.contains(&c.evse_id) {
                 c.transaction_id = Some(format!("tx-{}", c.evse_id));
-                c.limit = Some(16.0);
+                s.profiles.install(ChargingProfile {
+                    id: c.evse_id,
+                    assignment: Assignment::Tx {
+                        id: c.evse_id,
+                        transaction: format!("tx-{}", c.evse_id),
+                    },
+                    stack_level: 0,
+                    start_ms: 0,
+                    duration_s: None,
+                    valid_from_ms: None,
+                    valid_to_ms: None,
+                    limit: Limit {
+                        value: 16.0,
+                        unit: ChargingRateUnitEnumType::A,
+                    },
+                });
             }
         }
         s
@@ -1408,8 +1820,8 @@ mod tests {
                 assert_eq!(c.status, "Available");
                 assert_eq!(c.session_energy, 0.0);
                 assert_eq!(c.transaction_id, None);
-                assert_eq!(c.limit, None);
             }
+            assert_eq!(h.state.read().profiles, ProfileStore::default());
         }
         for request in [
             json!({ "type": "Immediate" }),
@@ -1437,7 +1849,7 @@ mod tests {
             assert_eq!(other.status, "Occupied");
             assert_eq!(other.session_energy, 1.5);
             assert_eq!(other.charging_state, ChargingState::Charging);
-            assert_eq!(other.limit, Some(16.0));
+            assert_eq!(st.limits(other, now_ms()).tx, amps(16.0));
         }
         check::<V2_0_1>();
         check::<V2_1>();
@@ -1655,6 +2067,46 @@ mod tests {
         check::<V2_1>(OcppVersion::V2_1).await;
     }
 
+    #[test]
+    /// OC-R-072, OC-R-263 — a reset keeps the profiles that are not scoped to a transaction.
+    fn ut_reset_keeps_other_profiles() {
+        let mut s = two_evses();
+        s.connectors[0].transaction_id = Some("tx".into());
+        let profile = |id, assignment| ChargingProfile {
+            id,
+            assignment,
+            stack_level: 0,
+            start_ms: 0,
+            duration_s: None,
+            valid_from_ms: None,
+            valid_to_ms: None,
+            limit: Limit {
+                value: 16.0,
+                unit: ChargingRateUnitEnumType::A,
+            },
+        };
+        let default = profile(
+            2,
+            Assignment::General {
+                purpose: ChargingProfilePurposeEnumType::TxDefaultProfile,
+                id: 1,
+            },
+        );
+        s.profiles.install(profile(
+            1,
+            Assignment::Tx {
+                id: 1,
+                transaction: "tx".into(),
+            },
+        ));
+        s.profiles.install(default.clone());
+        let h = handler_with(s);
+        responded::<V2_0_1>(&h, "Reset", json!({ "type": "Immediate" }));
+        let mut expected = ProfileStore::default();
+        expected.install(default);
+        assert_eq!(h.state.read().profiles, expected);
+    }
+
     /// The answered status and the messages to send after it.
     fn trigger_answer<V: Inbound>(
         state: CsState,
@@ -1785,9 +2237,14 @@ mod tests {
             let follow_up = follow_up.expect("a follow-up for the transaction");
             {
                 let mut s = state.write();
-                let c = &mut s.connectors[0];
-                c.end_tx();
-                c.start_tx();
+                let CsState {
+                    connectors,
+                    profiles,
+                    ..
+                } = &mut *s;
+                let c = &mut connectors[0];
+                c.end_tx(profiles);
+                c.start_tx(profiles);
                 c.tx_confirmed = true;
             }
             follow_up.await;
