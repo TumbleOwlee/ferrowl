@@ -16,6 +16,7 @@ use ferrowl_ocpp::cs::{Client, ClientBuilder, Command, Config, CsActionHandler};
 use ferrowl_ocpp::{Error, Version};
 
 use crate::module::ocpp::client::registration::BootAnswer;
+use crate::module::ocpp::client::trigger::TriggeredMessage;
 use crate::module::ocpp::client::view::{ClientState, ClientVersion};
 use crate::module::ocpp::config::device::{ConnectorRef, OcppDeviceConfig};
 use crate::module::ocpp::config::session::OcppSpec;
@@ -503,6 +504,21 @@ pub(crate) async fn send_status_notification<V: ClientVersion>(
     sender.send_scoped(action, scope).await
 }
 
+/// The log scope and `name` payload of `connector`, from current state. `None` when the connector is
+/// gone.
+fn connector_payload<V: ClientVersion>(
+    s: &V::Cs,
+    name: &str,
+    connector: ConnectorRef,
+) -> Option<(Scope, Value)> {
+    let i = (0..s.connector_count()).find(|&i| V::connector_ref(s, i) == connector)?;
+    let address = Scope {
+        evse: connector.evse,
+        connector: Some(connector.connector),
+    };
+    Some((V::scope_of(s, i), V::state_payload(s, name, address)))
+}
+
 /// OC-R-224 — one `StatusNotification` per connector, sent after an `Accepted` boot. Best effort: a
 /// failed send is in the message log and does not stop the rest.
 pub(crate) async fn send_connector_statuses<V: ClientVersion>(
@@ -518,21 +534,7 @@ pub(crate) async fn send_connector_statuses<V: ClientVersion>(
     for connector in connectors {
         // Built right before the send: the connector can change while an earlier status is
         // awaiting its answer.
-        let target = {
-            let s = state.read();
-            (0..s.connector_count())
-                .find(|&i| V::connector_ref(&s, i) == connector)
-                .map(|i| {
-                    let address = Scope {
-                        evse: connector.evse,
-                        connector: Some(connector.connector),
-                    };
-                    (
-                        V::scope_of(&s, i),
-                        V::state_payload(&s, "StatusNotification", address),
-                    )
-                })
-        };
+        let target = connector_payload::<V>(&state.read(), "StatusNotification", connector);
         let Some((scope, payload)) = target else {
             continue;
         };
@@ -575,25 +577,74 @@ pub struct StopReport<V: Version> {
     pub stop: V::Action,
 }
 
-/// Sends each report's stop message, then (OC-R-215) a `StatusNotification` for its connector,
-/// if that connector still exists. Never applies the post-send state change: it would clear a
-/// transaction started since the report was built. `send_scoped` records each failure in the
-/// message log.
-pub(crate) async fn send_stop_reports<V: ClientVersion>(
+/// What the station still has to send once a Call is answered.
+pub enum AfterAnswer<V: Version> {
+    Stop(StopReport<V>),
+    Trigger(TriggeredMessage),
+}
+
+/// Sends the items one at a time. For a `Stop` report it sends the stop message, then (OC-R-215) a
+/// `StatusNotification` for its connector, if that connector still exists. Never applies the
+/// post-send state change: it would clear a transaction started since the report was built.
+/// `send_scoped` records each failure in the message log.
+pub(crate) async fn send_after_answer<V: ClientVersion>(
     sender: OcppSender<V>,
     state: Arc<parking_lot::RwLock<V::Cs>>,
-    reports: Vec<StopReport<V>>,
+    items: Vec<AfterAnswer<V>>,
 ) {
-    for report in reports {
-        let _ = sender.clone().send_scoped(report.stop, report.scope).await;
-        let payload = {
-            let s = state.read();
-            V::connector_status_payload(&s, report.connector_id)
-        };
-        let Some(payload) = payload else { continue };
-        if let Ok(action) = V::decode_call("StatusNotification", payload) {
-            let _ = sender.clone().send_scoped(action, report.scope).await;
+    for item in items {
+        match item {
+            AfterAnswer::Stop(report) => {
+                let _ = sender.clone().send_scoped(report.stop, report.scope).await;
+                let payload = {
+                    let s = state.read();
+                    V::connector_status_payload(&s, report.connector_id)
+                };
+                let Some(payload) = payload else { continue };
+                if let Ok(action) = V::decode_call("StatusNotification", payload) {
+                    let _ = sender.clone().send_scoped(action, report.scope).await;
+                }
+            }
+            AfterAnswer::Trigger(message) => {
+                send_triggered(sender.clone(), &state, message).await;
+            }
         }
+    }
+}
+
+/// Builds the message from current state and sends it. A boot's answer counts like any other, but a
+/// failed triggered boot leaves the time of the next automatic one (OC-E-109).
+async fn send_triggered<V: ClientVersion>(
+    sender: OcppSender<V>,
+    state: &Arc<parking_lot::RwLock<V::Cs>>,
+    message: TriggeredMessage,
+) {
+    let (name, connector) = match message {
+        TriggeredMessage::BootNotification => ("BootNotification", None),
+        TriggeredMessage::Heartbeat => ("Heartbeat", None),
+        TriggeredMessage::MeterValues(connector) => ("MeterValues", Some(connector)),
+        TriggeredMessage::StatusNotification(connector) => ("StatusNotification", Some(connector)),
+    };
+    let (connection, built) = {
+        let s = state.read();
+        let built = match connector {
+            Some(connector) => connector_payload::<V>(&s, name, connector),
+            None => Some((Scope::CS, V::state_payload(&s, name, Scope::CS))),
+        };
+        (s.registration().connection(), built)
+    };
+    let Some((scope, payload)) = built else {
+        return;
+    };
+    let Ok(mut action) = V::decode_call(name, payload) else {
+        return;
+    };
+    V::mark_triggered(&mut action);
+    let response = sender.clone().send_scoped(action, scope).await;
+    if name == "BootNotification"
+        && let Ok(response) = response
+    {
+        take_boot_answer(sender, state, connection, &response).await;
     }
 }
 
@@ -1481,7 +1532,12 @@ mod tests {
             stop,
         };
 
-        send_stop_reports(OcppSender::detached(messages.clone()), state, vec![report]).await;
+        send_after_answer(
+            OcppSender::detached(messages.clone()),
+            state,
+            vec![AfterAnswer::Stop(report)],
+        )
+        .await;
 
         let messages = messages.read().await;
         assert!(messages.iter().any(|m| m.name == "StopTransaction"));
@@ -1588,5 +1644,94 @@ mod tests {
         assert!(!known);
         assert_eq!(label, "None");
         assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    /// Runs `send_after_answer` for `messages_to_send` on `state` and returns the sent Calls.
+    async fn triggered_calls<V: ClientVersion>(
+        state: Arc<parking_lot::RwLock<V::Cs>>,
+        messages_to_send: Vec<TriggeredMessage>,
+    ) -> Vec<(String, Value)> {
+        let messages: Messages = Default::default();
+        let items = messages_to_send
+            .into_iter()
+            .map(AfterAnswer::Trigger)
+            .collect();
+        send_after_answer(OcppSender::<V>::detached(messages.clone()), state, items).await;
+        messages
+            .read()
+            .await
+            .iter()
+            .filter(|m| m.direction == Dir::Out)
+            .map(|m| (m.name.clone(), m.payload.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    /// OC-R-239, OC-R-241 — every triggered meter sample has the context `Trigger`, and a triggered
+    /// 2.x boot has the reason `Triggered`.
+    async fn ut_triggered_messages_are_marked() {
+        async fn check<V: ClientVersion>(boot_reason: Option<&str>)
+        where
+            V::Cs: Default,
+        {
+            let cs = V::Cs::default();
+            let connector = V::connector_ref(&cs, 0);
+            let calls = triggered_calls::<V>(
+                Arc::new(parking_lot::RwLock::new(cs)),
+                vec![
+                    TriggeredMessage::MeterValues(connector),
+                    TriggeredMessage::BootNotification,
+                ],
+            )
+            .await;
+
+            let names: Vec<&str> = calls.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["MeterValues", "BootNotification"]);
+            let samples: Vec<&Value> = calls[0].1["meterValue"]
+                .as_array()
+                .expect("meterValue")
+                .iter()
+                .flat_map(|v| v["sampledValue"].as_array().expect("sampledValue"))
+                .collect();
+            assert!(!samples.is_empty());
+            for sample in samples {
+                assert_eq!(sample["context"], "Trigger", "{sample}");
+            }
+            assert_eq!(calls[1].1["reason"].as_str(), boot_reason);
+        }
+        check::<ferrowl_ocpp::V1_6>(None).await;
+        check::<ferrowl_ocpp::V2_0_1>(Some("Triggered")).await;
+        check::<ferrowl_ocpp::V2_1>(Some("Triggered")).await;
+    }
+
+    #[tokio::test]
+    /// OC-E-121 — the message of a removed connector is skipped, the others are still sent.
+    async fn ut_message_of_a_removed_connector_is_skipped() {
+        use crate::module::ocpp::client::v1_6::state::CsState;
+        use ferrowl_ocpp::V1_6;
+
+        let mut cs = CsState::default();
+        cs.connectors.clear();
+        cs.add_connector(1);
+        cs.add_connector(2);
+        let refs = [V1_6::connector_ref(&cs, 0), V1_6::connector_ref(&cs, 1)];
+        cs.connectors.retain(|c| c.connector_id != 1);
+
+        let calls = triggered_calls::<V1_6>(
+            Arc::new(parking_lot::RwLock::new(cs)),
+            vec![
+                TriggeredMessage::MeterValues(refs[0]),
+                TriggeredMessage::MeterValues(refs[1]),
+                TriggeredMessage::StatusNotification(refs[0]),
+                TriggeredMessage::StatusNotification(refs[1]),
+            ],
+        )
+        .await;
+
+        let sent: Vec<(&str, i64)> = calls
+            .iter()
+            .map(|(n, p)| (n.as_str(), p["connectorId"].as_i64().expect("connectorId")))
+            .collect();
+        assert_eq!(sent, [("MeterValues", 2), ("StatusNotification", 2)]);
     }
 }

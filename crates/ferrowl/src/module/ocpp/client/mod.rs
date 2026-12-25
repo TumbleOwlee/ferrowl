@@ -7,6 +7,7 @@ pub mod config;
 pub mod handler;
 pub mod lua_sim;
 pub mod registration;
+pub mod trigger;
 pub mod v1_6;
 pub mod v2_0_1;
 pub mod v2_1;

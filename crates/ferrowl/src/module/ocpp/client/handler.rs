@@ -23,7 +23,7 @@ use ferrowl_ocpp::cs::{CsActionHandler, FollowUp};
 use ferrowl_ocpp::{CallError, CallErrorCode, Version};
 
 use crate::module::ocpp::client::backend::{
-    Dir, Messages, OcppMessage, OcppSender, StopReport, push_capped, send_stop_reports,
+    AfterAnswer, Dir, Messages, OcppMessage, OcppSender, push_capped, send_after_answer,
 };
 use crate::module::ocpp::client::v2_0_1::state::CsState;
 use crate::module::ocpp::client::v2_common::{inbound_scope, unknown_evse};
@@ -41,7 +41,7 @@ pub trait Inbound: Version {
         state: &Arc<RwLock<CsState>>,
         sender: &OcppSender<Self>,
         action: &Self::Action,
-        stops: &mut Vec<StopReport<Self>>,
+        after: &mut Vec<AfterAnswer<Self>>,
     ) -> (Result<Self::Response, CallError>, String)
     where
         Self: Sized;
@@ -100,7 +100,7 @@ impl<V: Inbound + ClientVersion<Cs = CsState>> CsActionHandler<V> for CsStateHan
         // Reject Calls targeting an EVSE this station does not have. `with_state` drops the read
         // guard before `respond()` runs (which takes its own write lock) — holding both deadlocks.
         let unknown = self.with_state(|s| unknown_evse(&request, s));
-        let mut stops = Vec::new();
+        let mut after = Vec::new();
         let (result, context) = match unknown {
             Some(e) => (
                 Err(CallError::new(
@@ -109,7 +109,7 @@ impl<V: Inbound + ClientVersion<Cs = CsState>> CsActionHandler<V> for CsStateHan
                 )),
                 format!("unknown evse {e}"),
             ),
-            None => V::respond(&self.state, &self.sender, &action, &mut stops),
+            None => V::respond(&self.state, &self.sender, &action, &mut after),
         };
         let reply_payload = match &result {
             Ok(resp) => encode_response_or_log::<V>(resp),
@@ -118,11 +118,11 @@ impl<V: Inbound + ClientVersion<Cs = CsState>> CsActionHandler<V> for CsStateHan
         let ok = result.is_ok();
         let scope = inbound_scope(&request);
         let messages = self.messages.clone();
-        let follow_up = (!stops.is_empty()).then(|| {
-            Box::pin(send_stop_reports(
+        let follow_up = (!after.is_empty()).then(|| {
+            Box::pin(send_after_answer(
                 self.sender.clone(),
                 self.state.clone(),
-                stops,
+                after,
             )) as FollowUp
         });
         async move {
@@ -1316,7 +1316,10 @@ mod tests {
         );
         stops
             .into_iter()
-            .map(|r| {
+            .map(|item| {
+                let AfterAnswer::Stop(r) = item else {
+                    panic!("expected a stop report");
+                };
                 assert_eq!(V::action_name(&r.stop), "TransactionEvent");
                 let payload = V::encode_action(&r.stop).expect("stop encodes");
                 (r.connector_id, r.scope, payload)

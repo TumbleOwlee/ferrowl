@@ -5,6 +5,7 @@
 //! (transaction), SetChargingProfile / ClearChargingProfile (limit), UnlockConnector. Every other
 //! inbound Call is default-accepted (see `UNHANDLED.md`). Each inbound Call and our reply are recorded.
 //! A Remote Stop or Reset also reports each transaction it ends to the CSMS.
+//! A `TriggerMessage` sends the requested messages after its answer.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -19,15 +20,18 @@ use ferrowl_ocpp::v1_6::messages::get_configuration::GetConfigurationResponse;
 use ferrowl_ocpp::v1_6::messages::reset::ResetResponse;
 use ferrowl_ocpp::v1_6::messages::set_charging_profile::SetChargingProfileResponse;
 use ferrowl_ocpp::v1_6::messages::stop_transaction::StopTransactionRequest;
+use ferrowl_ocpp::v1_6::messages::trigger_message::TriggerMessageResponse;
 use ferrowl_ocpp::v1_6::types::{
-    AvailabilityType, ChargingProfileStatus, ConfigurationStatus, KeyValue, Reason,
-    ResetRequestStatus, ResetResponseStatus,
+    AvailabilityType, ChargingProfileStatus, ConfigurationStatus, KeyValue, MessageTrigger, Reason,
+    ResetRequestStatus, ResetResponseStatus, TriggerMessageStatus,
 };
 use ferrowl_ocpp::{Action16, CallError, CallErrorCode, Response16, V1_6, Version};
 
 use crate::module::ocpp::client::backend::{
-    Dir, Messages, OcppMessage, OcppSender, StopReport, push_capped, rfc3339_now, send_stop_reports,
+    AfterAnswer, Dir, Messages, OcppMessage, OcppSender, StopReport, push_capped, rfc3339_now,
+    send_after_answer,
 };
+use crate::module::ocpp::client::trigger::TriggeredMessage;
 use crate::module::ocpp::client::v1_6::state::{ConnectorState, CsState};
 use crate::module::ocpp::lock::HasState;
 use crate::module::ocpp::scope::Scope;
@@ -128,7 +132,7 @@ impl CsStateHandler {
     fn respond(
         &self,
         action: &Action16,
-        stops: &mut Vec<StopReport<V1_6>>,
+        after: &mut Vec<AfterAnswer<V1_6>>,
     ) -> (Result<Response16, CallError>, String) {
         match action {
             Action16::GetConfiguration(req) => self.with_state(|state| {
@@ -185,7 +189,7 @@ impl CsStateHandler {
                 };
                 self.with_state_mut(|state| {
                     for c in &mut state.connectors {
-                        stops.extend(stop_report(c, reason.clone()));
+                        after.extend(stop_report(c, reason.clone()).map(AfterAnswer::Stop));
                         c.status = "Available".to_string();
                         c.session_energy = 0.0;
                     }
@@ -386,7 +390,7 @@ impl CsStateHandler {
                         .find(|c| c.transaction_id == Some(tx))
                     {
                         Some(c) => {
-                            stops.extend(stop_report(c, Reason::Remote));
+                            after.extend(stop_report(c, Reason::Remote).map(AfterAnswer::Stop));
                             format!("stopped tx {tx} on connector {}", c.connector_id)
                         }
                         None => format!("no active tx {tx}"),
@@ -427,6 +431,49 @@ impl CsStateHandler {
                     .expect("UnlockConnector is a known action");
                 (Ok(resp), format!("connector {} unlocked", req.connector_id))
             }),
+            Action16::TriggerMessage(req) => {
+                let targets = || {
+                    let connector = req.connector_id.map(i64::from);
+                    self.with_state(|s| TriggeredMessage::targets::<V1_6>(s, None, connector))
+                };
+                let messages: Option<Vec<_>> = match req.requested_message {
+                    MessageTrigger::BootNotification => {
+                        Some(vec![TriggeredMessage::BootNotification])
+                    }
+                    MessageTrigger::Heartbeat => Some(vec![TriggeredMessage::Heartbeat]),
+                    MessageTrigger::MeterValues => Some(
+                        targets()
+                            .into_iter()
+                            .map(TriggeredMessage::MeterValues)
+                            .collect(),
+                    ),
+                    MessageTrigger::StatusNotification => Some(
+                        targets()
+                            .into_iter()
+                            .map(TriggeredMessage::StatusNotification)
+                            .collect(),
+                    ),
+                    MessageTrigger::DiagnosticsStatusNotification
+                    | MessageTrigger::FirmwareStatusNotification => None,
+                };
+                let (status, context) = match &messages {
+                    None => (
+                        TriggerMessageStatus::NotImplemented,
+                        "trigger not implemented",
+                    ),
+                    Some(m) if m.is_empty() => {
+                        (TriggerMessageStatus::Rejected, "nothing to trigger")
+                    }
+                    Some(_) => (TriggerMessageStatus::Accepted, "trigger accepted"),
+                };
+                after.extend(messages.into_iter().flatten().map(AfterAnswer::Trigger));
+                (
+                    Ok(Response16::TriggerMessage(Box::new(
+                        TriggerMessageResponse { status },
+                    ))),
+                    context.to_string(),
+                )
+            }
             other => {
                 let name = V1_6::action_name(other);
                 match V1_6::default_response(name) {
@@ -463,7 +510,7 @@ impl CsActionHandler<V1_6> for CsStateHandler {
         // read guard before `respond()` runs (which takes its own write lock) — holding both
         // deadlocks.
         let unknown = self.with_state(|s| unknown_connector(&request, s));
-        let mut stops = Vec::new();
+        let mut after = Vec::new();
         let (result, context) = match unknown {
             Some(id) => (
                 Err(CallError::new(
@@ -472,7 +519,7 @@ impl CsActionHandler<V1_6> for CsStateHandler {
                 )),
                 format!("unknown connector {id}"),
             ),
-            None => self.respond(&action, &mut stops),
+            None => self.respond(&action, &mut after),
         };
         let reply_payload = match &result {
             Ok(resp) => encode_response_or_log::<V1_6>(resp),
@@ -481,11 +528,11 @@ impl CsActionHandler<V1_6> for CsStateHandler {
         let ok = result.is_ok();
         let scope = inbound_scope(&request);
         let messages = self.messages.clone();
-        let follow_up = (!stops.is_empty()).then(|| {
-            Box::pin(send_stop_reports(
+        let follow_up = (!after.is_empty()).then(|| {
+            Box::pin(send_after_answer(
                 self.sender.clone(),
                 self.state.clone(),
-                stops,
+                after,
             )) as FollowUp
         });
         async move {
@@ -1165,7 +1212,10 @@ mod tests {
         assert!(h.respond(&action, &mut stops).0.is_ok(), "{name} rejected");
         stops
             .into_iter()
-            .map(|r| {
+            .map(|item| {
+                let AfterAnswer::Stop(r) = item else {
+                    panic!("expected a stop report");
+                };
                 assert_eq!(V1_6::action_name(&r.stop), "StopTransaction");
                 let payload = V1_6::encode_action(&r.stop).expect("stop encodes");
                 (r.connector_id, r.scope, payload)
@@ -1379,5 +1429,183 @@ mod tests {
         .await;
         assert_eq!(names(&calls), ["StopTransaction", "StatusNotification"]);
         assert_available(&calls[1], 1);
+    }
+
+    fn trigger(payload: serde_json::Value) -> Action16 {
+        V1_6::decode_call("TriggerMessage", payload).expect("action decodes")
+    }
+
+    /// The answered status and the messages to send after it.
+    fn trigger_answer(h: &CsStateHandler, requested: &str) -> (String, Vec<TriggeredMessage>) {
+        let mut after = Vec::new();
+        let response = h
+            .respond(
+                &trigger(json!({ "requestedMessage": requested })),
+                &mut after,
+            )
+            .0
+            .expect("answered");
+        let response = V1_6::encode_response(&response).expect("response encodes");
+        let messages = after
+            .into_iter()
+            .map(|item| {
+                let AfterAnswer::Trigger(message) = item else {
+                    panic!("expected a triggered message");
+                };
+                message
+            })
+            .collect();
+        (
+            response["status"].as_str().expect("status").to_string(),
+            messages,
+        )
+    }
+
+    #[test]
+    /// OC-R-232, OC-R-237, OC-R-242, OC-E-118 — the four supported messages are `Accepted`, the
+    /// others `NotImplemented`, no target covers every connector, and without one there is nothing
+    /// to report.
+    fn ut_trigger_answers() {
+        use TriggeredMessage::{BootNotification, Heartbeat, MeterValues, StatusNotification};
+
+        let connector = |connector| crate::module::ocpp::config::device::ConnectorRef {
+            evse: None,
+            connector,
+        };
+        let h = handler_with(two_connectors());
+        for (requested, messages) in [
+            ("BootNotification", vec![BootNotification]),
+            ("Heartbeat", vec![Heartbeat]),
+            (
+                "MeterValues",
+                vec![MeterValues(connector(1)), MeterValues(connector(2))],
+            ),
+            (
+                "StatusNotification",
+                vec![
+                    StatusNotification(connector(1)),
+                    StatusNotification(connector(2)),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                trigger_answer(&h, requested),
+                ("Accepted".to_string(), messages),
+                "{requested}"
+            );
+        }
+        for requested in [
+            "DiagnosticsStatusNotification",
+            "FirmwareStatusNotification",
+        ] {
+            assert_eq!(
+                trigger_answer(&h, requested),
+                ("NotImplemented".to_string(), vec![]),
+                "{requested}"
+            );
+        }
+
+        let mut empty = CsState::default();
+        empty.connectors.clear();
+        let h = handler_with(empty);
+        for requested in ["MeterValues", "StatusNotification"] {
+            assert_eq!(
+                trigger_answer(&h, requested),
+                ("Rejected".to_string(), vec![]),
+                "{requested}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    /// OC-E-120 — a follow-up dropped before it runs sends none of the triggered messages.
+    async fn ut_dropped_trigger_follow_up_sends_nothing() {
+        let messages = Arc::new(tokio::sync::RwLock::new(Vec::<OcppMessage>::new()));
+        let handler = CsStateHandler::new(
+            Arc::new(AtomicBool::new(false)),
+            messages.clone(),
+            Arc::new(RwLock::new(two_connectors())),
+            OcppSender::<V1_6>::detached(messages.clone()),
+        );
+        let (answer, follow_up) = handler
+            .handle_call_with_follow_up(trigger(json!({ "requestedMessage": "MeterValues" })))
+            .await;
+        assert!(answer.is_ok());
+        drop(follow_up.expect("a follow-up for the triggered messages"));
+        assert!(
+            messages
+                .read()
+                .await
+                .iter()
+                .all(|m| m.name != "MeterValues")
+        );
+    }
+
+    fn trigger_status(response: &Response16) -> serde_json::Value {
+        V1_6::encode_response(response).expect("response encodes")["status"].clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-230, OC-R-231, OC-R-242, OC-R-245 — a trigger for one connector's status sends that
+    /// status and no other Call.
+    async fn it_trigger_reports_one_connector() {
+        let mut state = two_connectors();
+        state.connector_mut(1).expect("connector exists").status = "Faulted".to_string();
+        let (response, calls) = calls_after(
+            state,
+            trigger(json!({ "requestedMessage": "StatusNotification", "connectorId": 1 })),
+            Fault::None,
+            None,
+            1,
+        )
+        .await;
+        assert_eq!(trigger_status(&response), "Accepted");
+        assert_eq!(names(&calls), ["StatusNotification"]);
+        assert_eq!(calls[0].1["connectorId"], 1);
+        assert_eq!(calls[0].1["status"], "Faulted");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-230, OC-R-232, OC-R-233, OC-R-238, OC-R-239, OC-R-242, OC-R-245 — a trigger naming no
+    /// connector sends one `MeterValues` per connector in list order, without a transaction.
+    async fn it_trigger_sends_meter_values_per_connector() {
+        let (response, calls) = calls_after(
+            two_connectors(),
+            trigger(json!({ "requestedMessage": "MeterValues" })),
+            Fault::None,
+            None,
+            2,
+        )
+        .await;
+        assert_eq!(trigger_status(&response), "Accepted");
+        assert_eq!(names(&calls), ["MeterValues", "MeterValues"]);
+        assert_eq!(calls[0].1["connectorId"], 1);
+        assert_eq!(calls[1].1["connectorId"], 2);
+        for (_, payload) in &calls {
+            let samples = payload["meterValue"][0]["sampledValue"]
+                .as_array()
+                .expect("samples");
+            assert!(!samples.is_empty());
+            assert!(samples.iter().all(|s| s["context"] == "Trigger"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-E-125 — a rejected or unanswered triggered message does not stop the rest.
+    async fn it_failed_triggered_message_does_not_stop_the_rest() {
+        for (fault, timeout_ms) in [
+            (Fault::Reject("MeterValues"), None),
+            (Fault::NoAnswer("MeterValues"), Some(200)),
+        ] {
+            let (_, calls) = calls_after(
+                two_connectors(),
+                trigger(json!({ "requestedMessage": "MeterValues" })),
+                fault,
+                timeout_ms,
+                2,
+            )
+            .await;
+            assert_eq!(names(&calls), ["MeterValues", "MeterValues"]);
+        }
     }
 }

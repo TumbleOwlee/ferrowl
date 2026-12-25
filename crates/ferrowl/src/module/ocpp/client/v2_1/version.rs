@@ -20,7 +20,9 @@ use crate::module::ocpp::client::view::{
 };
 use crate::module::ocpp::config::device::ConnectorRef;
 use crate::module::ocpp::scope::Scope;
-use ferrowl_ocpp::{V2_1, Version};
+use ferrowl_ocpp::v2_1::enumerations::boot_reason::BootReasonEnumType;
+use ferrowl_ocpp::v2_1::enumerations::reading_context::ReadingContextEnumType;
+use ferrowl_ocpp::{Action21, V2_1, Version};
 
 impl ClientVersion for V2_1 {
     type Cs = CsState;
@@ -123,6 +125,20 @@ impl ClientVersion for V2_1 {
 
     fn connector_status_payload(s: &CsState, connector_id: i64) -> Option<serde_json::Value> {
         common::connector_status_payload(s, connector_id)
+    }
+
+    fn mark_triggered(action: &mut Self::Action) {
+        match action {
+            Action21::BootNotification(req) => req.reason = BootReasonEnumType::Triggered,
+            Action21::MeterValues(req) => {
+                for value in &mut req.meter_value {
+                    for sample in &mut value.sampled_value {
+                        sample.context = Some(ReadingContextEnumType::Trigger);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn state_payload(s: &CsState, name: &str, scope: Scope) -> serde_json::Value {

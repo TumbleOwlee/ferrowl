@@ -32,7 +32,7 @@ use ferrowl_ocpp::v2_0_1::messages::set_variables::SetVariablesResponse;
 use ferrowl_ocpp::v2_0_1::messages::transaction_event::TransactionEventRequest;
 use ferrowl_ocpp::{Action201, CallError, CallErrorCode, Response201, V2_0_1, Version};
 
-use crate::module::ocpp::client::backend::{OcppSender, StopReport, rfc3339_now};
+use crate::module::ocpp::client::backend::{AfterAnswer, OcppSender, StopReport, rfc3339_now};
 use crate::module::ocpp::client::config::ConfigKey;
 use crate::module::ocpp::client::handler::Inbound;
 use crate::module::ocpp::client::v2_0_1::state::{ChargingState, ConnectorState, CsState};
@@ -88,7 +88,7 @@ impl Inbound for V2_0_1 {
         state: &Arc<RwLock<CsState>>,
         sender: &OcppSender<V2_0_1>,
         action: &Action201,
-        stops: &mut Vec<StopReport<V2_0_1>>,
+        after: &mut Vec<AfterAnswer<V2_0_1>>,
     ) -> (Result<Response201, CallError>, String) {
         match action {
             Action201::GetVariables(req) => with_state(state, |s| {
@@ -166,11 +166,14 @@ impl Inbound for V2_0_1 {
                     .iter_mut()
                     .filter(|c| evse.is_none_or(|e| c.evse_id == e))
                 {
-                    stops.extend(stop_report(
-                        c,
-                        TriggerReasonEnumType::ResetCommand,
-                        ReasonEnumType::ImmediateReset,
-                    ));
+                    after.extend(
+                        stop_report(
+                            c,
+                            TriggerReasonEnumType::ResetCommand,
+                            ReasonEnumType::ImmediateReset,
+                        )
+                        .map(AfterAnswer::Stop),
+                    );
                     c.status = "Available".to_string();
                     c.session_energy = 0.0;
                     c.charging_state = ChargingState::Idle;
@@ -381,11 +384,14 @@ impl Inbound for V2_0_1 {
                         .find(|c| c.transaction_id.as_deref() == Some(tx.as_str()))
                     {
                         Some(c) => {
-                            stops.extend(stop_report(
-                                c,
-                                TriggerReasonEnumType::RemoteStop,
-                                ReasonEnumType::Remote,
-                            ));
+                            after.extend(
+                                stop_report(
+                                    c,
+                                    TriggerReasonEnumType::RemoteStop,
+                                    ReasonEnumType::Remote,
+                                )
+                                .map(AfterAnswer::Stop),
+                            );
                             format!("stopped tx {tx} on evse {}", c.evse_id)
                         }
                         None => format!("no active tx {tx}"),

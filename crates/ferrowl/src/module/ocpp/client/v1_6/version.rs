@@ -10,7 +10,8 @@ use std::sync::atomic::AtomicBool;
 use parking_lot::RwLock;
 
 use ferrowl_lua::module::ValueType;
-use ferrowl_ocpp::V1_6;
+use ferrowl_ocpp::v1_6::types::ReadingContext;
+use ferrowl_ocpp::{Action16, V1_6};
 
 use crate::module::ocpp::action_dialog::ActionSpec;
 use crate::module::ocpp::client::backend::{Messages, OcppSender, rfc3339_now};
@@ -299,6 +300,16 @@ impl ClientVersion for V1_6 {
     fn connector_status_payload(s: &CsState, connector_id: i64) -> Option<serde_json::Value> {
         s.connector(connector_id)
             .map(|c| status_notification(c.connector_id, &c.status))
+    }
+
+    fn mark_triggered(action: &mut Self::Action) {
+        if let Action16::MeterValues(req) = action {
+            for value in &mut req.meter_value {
+                for sample in &mut value.sampled_value {
+                    sample.context = Some(ReadingContext::Trigger);
+                }
+            }
+        }
     }
 
     fn state_payload(s: &CsState, name: &str, scope: Scope) -> serde_json::Value {

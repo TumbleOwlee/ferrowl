@@ -197,6 +197,10 @@ pub trait ClientVersion: Version + Sized + 'static {
     /// has it any more.
     fn connector_status_payload(s: &Self::Cs, connector_id: i64) -> Option<serde_json::Value>;
 
+    /// Sets the reading context `Trigger` on every meter sample, and in 2.x the boot reason
+    /// `Triggered`.
+    fn mark_triggered(action: &mut Self::Action);
+
     /// Build a `TransactionEvent(Started)` for `scope`, minting a tx id (2.0.1 only).
     fn start_event(_s: &mut Self::Cs, _scope: Scope) -> serde_json::Value {
         serde_json::json!({})
