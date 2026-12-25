@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use ferrowl_ocpp::cs::{Client, ClientBuilder, Command, Config, CsActionHandler};
 use ferrowl_ocpp::{Error, Version};
 
-use crate::module::ocpp::client::view::ClientVersion;
+use crate::module::ocpp::client::view::{ClientState, ClientVersion};
 use crate::module::ocpp::config::device::OcppDeviceConfig;
 use crate::module::ocpp::config::session::OcppSpec;
 use crate::module::ocpp::scope::Scope;
@@ -499,6 +499,35 @@ pub(crate) async fn send_status_notification<V: ClientVersion>(
     };
     let action = V::decode_call("StatusNotification", payload).map_err(Error::from)?;
     sender.send_scoped(action, scope).await
+}
+
+/// OC-R-213 — one `StatusNotification` per connector, sent after an `Accepted` boot. Best effort: a
+/// failed send is in the message log and does not stop the rest.
+pub(crate) async fn send_connector_statuses<V: ClientVersion>(
+    sender: OcppSender<V>,
+    state: &Arc<parking_lot::RwLock<V::Cs>>,
+) {
+    let targets: Vec<(Scope, Value)> = {
+        let s = state.read();
+        (0..s.connector_count())
+            .map(|i| {
+                let c = V::connector_ref(&s, i);
+                let address = Scope {
+                    evse: c.evse,
+                    connector: Some(c.connector),
+                };
+                (
+                    V::scope_of(&s, i),
+                    V::state_payload(&s, "StatusNotification", address),
+                )
+            })
+            .collect()
+    };
+    for (scope, payload) in targets {
+        if let Ok(action) = V::decode_call("StatusNotification", payload) {
+            let _ = sender.clone().send_scoped(action, scope).await;
+        }
+    }
 }
 
 /// OC-R-070 — on an accepted remote-start, build the version's transaction-start message from

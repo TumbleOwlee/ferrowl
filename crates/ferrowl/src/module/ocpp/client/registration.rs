@@ -66,6 +66,10 @@ impl Registration {
         self.next_boot = None;
     }
 
+    pub fn status(&self) -> Option<RegistrationStatus> {
+        self.status
+    }
+
     pub fn connection(&self) -> u64 {
         self.connection
     }
