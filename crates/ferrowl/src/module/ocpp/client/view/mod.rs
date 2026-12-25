@@ -207,6 +207,15 @@ pub trait ClientVersion: Version + Sized + 'static {
         None
     }
 
+    /// Builds a script's raw `TransactionEvent` (2.x only). The error says why nothing is sent.
+    fn script_transaction_event(
+        _s: &mut Self::Cs,
+        _scope: Scope,
+        _overrides: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err("not supported by this version".to_string())
+    }
+
     /// Apply a successful response's side-effects (1.6 transaction bookkeeping; 2.0.1 confirms the
     /// eagerly-minted tx).
     fn apply_post_send(

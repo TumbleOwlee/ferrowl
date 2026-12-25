@@ -85,43 +85,61 @@ impl<V: ClientVersion> ClientView<V> {
 
     /// Drain and send one Lua-enqueued action. The transaction shortcuts map to a TransactionEvent
     /// for the action's connector; state-driven and other actions build their payload then merge.
+    /// A refused action is not sent and its reason is logged.
     async fn dispatch_lua_action(
         &mut self,
         scope: Scope,
         name: &str,
         overrides: serde_json::Value,
     ) {
-        if let Some((send_name, payload)) = self.lua_action_payload(scope, name, overrides) {
-            self.send_payload(&send_name, payload, scope, false).await;
+        match self.lua_action_payload(scope, name, overrides) {
+            Ok(Some((send_name, payload))) => {
+                self.send_payload(&send_name, payload, scope, false).await;
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                self.log
+                    .write()
+                    .await
+                    .write(Level::Error, &format!("{name} {reason}"));
+            }
         }
     }
 
-    /// The action name and payload a Lua-enqueued action sends, or `None` when there is nothing
-    /// to send (a stop without an active transaction).
+    /// The action name and payload a Lua-enqueued action sends, or `Ok(None)` when there is
+    /// nothing to send (a stop without an active transaction). The error says why a
+    /// `TransactionEvent` is refused.
     fn lua_action_payload(
         &mut self,
         scope: Scope,
         name: &str,
         overrides: serde_json::Value,
-    ) -> Option<(String, serde_json::Value)> {
+    ) -> Result<Option<(String, serde_json::Value)>, String> {
         let (send_name, mut payload) = match name {
+            "TransactionEvent" if V::has_tx_shortcuts() => {
+                let payload =
+                    self.with_state_mut(|s| V::script_transaction_event(s, scope, overrides))?;
+                return Ok(Some((name.to_string(), payload)));
+            }
             "StartTransaction" if V::has_tx_shortcuts() => {
                 ("TransactionEvent".to_string(), self.start_event(scope))
             }
             "StopTransaction" if V::has_tx_shortcuts() => {
-                ("TransactionEvent".to_string(), self.stop_event(scope)?)
+                let Some(payload) = self.stop_event(scope) else {
+                    return Ok(None);
+                };
+                ("TransactionEvent".to_string(), payload)
             }
             n if V::state_driven().contains(&n) => (name.to_string(), self.state_payload(n, scope)),
             _ => {
                 let template = V::default_action(name)
                     .and_then(|a| V::encode_action(&a).ok())
                     .unwrap_or_else(|| serde_json::json!({}));
-                let template = self.with_state(|s| V::prefill_from_state(s, name, scope, template));
                 (name.to_string(), template)
             }
         };
         merge_overrides(&mut payload, overrides);
-        Some((send_name, payload))
+        Ok(Some((send_name, payload)))
     }
 
     fn make_handler(&self) -> V::Handler {
@@ -2287,7 +2305,7 @@ mod tests {
         assert_eq!(calls[1].1["connectorStatus"], "Available");
     }
 
-    /// OC-R-215 — a hand-written `Ended` is followed by the connector's current status and leaves
+    /// OC-R-215 — an `Ended` the operator wrote is followed by the connector's current status and leaves
     /// the transaction running.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn it_handwritten_ended_keeps_transaction_and_reports_status() {
@@ -2304,28 +2322,10 @@ mod tests {
         });
         v.deferred.send = Some(("TransactionEvent".to_string(), payload, scope));
         ModuleView::refresh(&mut v).await;
-        received(&calls, 2).await;
 
-        v.dispatch_lua_action(
-            scope,
-            "TransactionEvent",
-            serde_json::json!({ "eventType": "Ended" }),
-        )
-        .await;
-
-        let calls = received(&calls, 4).await;
-        assert_eq!(
-            names(&calls),
-            [
-                "TransactionEvent",
-                "StatusNotification",
-                "TransactionEvent",
-                "StatusNotification"
-            ]
-        );
+        let calls = received(&calls, 2).await;
+        assert_eq!(names(&calls), ["TransactionEvent", "StatusNotification"]);
         assert_eq!(calls[1].1["connectorStatus"], "Occupied");
-        assert_eq!(calls[2].1["eventType"], "Ended");
-        assert_eq!(calls[3].1["connectorStatus"], "Occupied");
         with_state_mut(&v.state, |s| {
             let c = s.connector_mut(1).expect("default connector");
             assert_eq!(c.transaction_id.as_deref(), Some("tx-1"));
@@ -2572,11 +2572,9 @@ mod tests {
     #[test]
     /// OC-R-209 — a script's raw `TransactionEvent` carries the connector's charging state next to its overrides.
     fn ut_script_raw_transaction_event_carries_charging_state() {
-        fn check<V: ClientVersion>(version: OcppVersion)
-        where
-            V::Cs: crate::module::ocpp::client::lua_sim::ClientFields,
-        {
+        fn check<V: ClientVersion<Cs = CsState2x>>(version: OcppVersion) {
             let mut v = client_view::<V>(version, 0);
+            charge_2x(&v);
             set_charging_state(&v, "EVConnected");
             let (name, payload) = v
                 .lua_action_payload(
@@ -2584,7 +2582,8 @@ mod tests {
                     "TransactionEvent",
                     serde_json::json!({ "seqNo": 3 }),
                 )
-                .expect("a raw action always has a payload");
+                .expect("the transaction runs")
+                .expect("an event to send");
             assert_eq!(name, "TransactionEvent");
             assert_eq!(payload["transactionInfo"]["chargingState"], "EVConnected");
             assert_eq!(payload["seqNo"], 3);
@@ -2596,17 +2595,16 @@ mod tests {
     #[test]
     /// OC-E-101 — a `transactionInfo` override replaces the prefilled object and fails to decode.
     fn ut_script_transaction_info_override_fails_decode() {
-        use ferrowl_ocpp::Version;
         let mut v = client_view::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1, 0);
-        let (_, payload) = v
+        charge_2x(&v);
+        let refused = v
             .lua_action_payload(
                 Scope::evse(1, Some(1)),
                 "TransactionEvent",
                 serde_json::json!({ "transactionInfo": "x" }),
             )
-            .expect("a raw action always has a payload");
-        assert_eq!(payload["transactionInfo"], "x");
-        assert!(ferrowl_ocpp::V2_0_1::decode_call("TransactionEvent", payload).is_err());
+            .expect_err("an object replaced by a string does not decode");
+        assert!(refused.starts_with("invalid payload: "), "{refused}");
     }
 
     /// OC-E-098 — the charging state is kept while offline, and a `TransactionEvent` send fails as any offline send.
@@ -2614,6 +2612,7 @@ mod tests {
     async fn ut_offline_charging_state_kept_and_send_fails() {
         use crate::module::ocpp::client::lua_sim::ClientFields;
         let mut v = client_view::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1, 0);
+        charge_2x(&v);
         set_charging_state(&v, "SuspendedEV");
         v.dispatch_lua_action(
             Scope::evse(1, Some(1)),
@@ -2955,12 +2954,14 @@ mod tests {
 
         let (_, status) = v
             .lua_action_payload(second, "StatusNotification", serde_json::json!({}))
+            .unwrap()
             .unwrap();
         assert_eq!(status["connectorId"], 2);
         assert_eq!(status["connectorStatus"], "Faulted");
 
         let (_, meter) = v
             .lua_action_payload(second, "MeterValues", serde_json::json!({}))
+            .unwrap()
             .unwrap();
         let sampled = meter["meterValue"][0]["sampledValue"].as_array().unwrap();
         assert!(
@@ -2976,6 +2977,7 @@ mod tests {
                 "StatusNotification",
                 serde_json::json!({}),
             )
+            .unwrap()
             .unwrap();
         assert_eq!(first["connectorId"], 1);
         assert_eq!(first["connectorStatus"], "Available");
@@ -3641,5 +3643,293 @@ mod tests {
 
         assert_2x_calls_are_queued_in_order::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
         assert_2x_calls_are_queued_in_order::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1).await;
+    }
+
+    /// Runs `code` once as a script, then lets the view send what the script queued.
+    async fn run_script<V: ClientVersion>(v: &mut ClientView<V>, code: &str) {
+        async fn done(log: &crate::module::view::SharedLog) -> usize {
+            script_lines(log)
+                .await
+                .iter()
+                .filter(|l| l.contains("script done"))
+                .count()
+        }
+        let before = done(&v.script_log).await;
+        v.run_script_once("test".into(), format!("{code}\nC_Log:Info('script done')"));
+        wait_until_async(
+            "the script ends",
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_secs(10),
+            async || (done(&v.script_log).await > before).then_some(()),
+        )
+        .await;
+        ModuleView::refresh(v).await;
+    }
+
+    /// A connected view whose connector 1 got its transaction from a script, with that
+    /// transaction's ID.
+    async fn charging_by_script<V>(
+        version: OcppVersion,
+    ) -> (csms::Server<V>, ClientView<V>, Calls, serde_json::Value)
+    where
+        V: ClientVersion<Cs = CsState2x>,
+        V::Action: Clone,
+    {
+        let (server, mut v, calls) = connected_view::<V>(version, Fault::None, None).await;
+        run_script(&mut v, "C_OCPP:Connector(1):StartTransaction()").await;
+        let started = received(&calls, 2).await;
+        let tx = started[0].1["transactionInfo"]["transactionId"].clone();
+        assert!(tx.is_string(), "{started:?}");
+        (server, v, calls, tx)
+    }
+
+    fn transaction_of<V: ClientVersion<Cs = CsState2x>>(v: &ClientView<V>) -> Option<String> {
+        with_state_mut(&v.state, |s| {
+            s.connector_mut(1)
+                .expect("default connector")
+                .transaction_id
+                .clone()
+        })
+    }
+
+    /// OC-R-270, OC-R-271, OC-R-272, OC-R-273, OC-R-274, OC-R-209 — a script reports a charging state of the running transaction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_script_reports_a_charging_state() {
+        async fn check<V>(version: OcppVersion)
+        where
+            V: ClientVersion<Cs = CsState2x>,
+            V::Action: Clone,
+        {
+            let before = crate::module::ocpp::client::backend::rfc3339_now();
+            let (_server, mut v, calls, tx) = charging_by_script::<V>(version).await;
+            run_script(
+                &mut v,
+                "C_OCPP:Connector(1):Set('Charging State', 'SuspendedEVSE')
+                 C_OCPP:Connector(1):TransactionEvent({ eventType = 'Updated', triggerReason = 'ChargingStateChanged' })",
+            )
+            .await;
+            let calls = received(&calls, 3).await;
+            let (name, event) = &calls[2];
+            assert_eq!(name, "TransactionEvent");
+            assert_eq!(event["eventType"], "Updated");
+            assert_eq!(event["transactionInfo"]["transactionId"], tx);
+            assert_eq!(event["transactionInfo"]["chargingState"], "SuspendedEVSE");
+            assert_eq!(event["seqNo"], 1);
+            assert_eq!(
+                event["evse"],
+                serde_json::json!({ "id": 1, "connectorId": 1 })
+            );
+            assert_eq!(event["triggerReason"], "ChargingStateChanged");
+            let stamp = event["timestamp"].as_str().expect("a timestamp");
+            assert!(stamp[..19] >= before[..19], "{stamp}");
+        }
+        check::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1).await;
+    }
+
+    /// OC-R-270, OC-R-271, OC-R-277 — an event sent right after the start takes the next sequence number.
+    // One thread: the recording CSMS handles each Call in its own task and could otherwise record
+    // them out of order.
+    #[tokio::test]
+    async fn it_script_event_follows_the_start() {
+        async fn check<V>(version: OcppVersion)
+        where
+            V: ClientVersion<Cs = CsState2x>,
+            V::Action: Clone,
+        {
+            let (_server, mut v, calls) = connected_view::<V>(version, Fault::None, None).await;
+            run_script(
+                &mut v,
+                "C_OCPP:Connector(1):StartTransaction()
+                 C_OCPP:Connector(1):TransactionEvent({ eventType = 'Updated' })",
+            )
+            .await;
+            let calls = received(&calls, 2).await;
+            assert_eq!(calls[0].1["eventType"], "Started");
+            assert_eq!(calls[0].1["seqNo"], 0);
+            assert_eq!(calls[1].1["eventType"], "Updated");
+            assert_eq!(calls[1].1["seqNo"], 1);
+            assert_eq!(
+                calls[1].1["transactionInfo"]["transactionId"],
+                calls[0].1["transactionInfo"]["transactionId"]
+            );
+        }
+        check::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1).await;
+    }
+
+    /// OC-R-276 — without a running transaction nothing is sent, the module log names the reason and the call returns `true`.
+    // One thread, for the recorded order of the Calls.
+    #[tokio::test]
+    async fn it_script_event_without_transaction_is_logged() {
+        async fn check<V>(version: OcppVersion)
+        where
+            V: ClientVersion<Cs = CsState2x>,
+            V::Action: Clone,
+        {
+            let (_server, mut v, calls) = connected_view::<V>(version, Fault::None, None).await;
+            run_script(
+                &mut v,
+                "C_Log:Info('queued=' .. tostring(C_OCPP:Connector(1):TransactionEvent({ eventType = 'Updated' })))
+                 C_OCPP:Connector(1):StatusNotification()",
+            )
+            .await;
+            let calls = received(&calls, 1).await;
+            assert_eq!(names(&calls), ["StatusNotification"]);
+            let script = script_lines(&v.script_log).await;
+            assert!(
+                script.iter().any(|l| l.contains("queued=true")),
+                "{script:?}"
+            );
+            let line = "TransactionEvent not sent: connector 1 has no running transaction";
+            assert!(
+                lines_of(&v.log)
+                    .await
+                    .contains(&(Level::Error, line.to_string()))
+            );
+        }
+        check::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1).await;
+    }
+
+    /// OC-R-275, OC-R-215 — a script's `Ended` is followed by the status and ends the transaction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_script_ended_couples_status_notification() {
+        async fn check<V>(version: OcppVersion)
+        where
+            V: ClientVersion<Cs = CsState2x>,
+            V::Action: Clone,
+        {
+            let (_server, mut v, calls, tx) = charging_by_script::<V>(version).await;
+            run_script(
+                &mut v,
+                "C_OCPP:Connector(1):TransactionEvent({ eventType = 'Ended', triggerReason = 'EnergyLimitReached' })",
+            )
+            .await;
+            let calls = received(&calls, 4).await;
+            assert_eq!(calls[2].1["eventType"], "Ended");
+            assert_eq!(calls[2].1["triggerReason"], "EnergyLimitReached");
+            assert_eq!(calls[2].1["transactionInfo"]["transactionId"], tx);
+            assert_eq!(calls[3].0, "StatusNotification");
+            assert_eq!(calls[3].1["connectorStatus"], "Available");
+            assert_eq!(transaction_of(&v), None);
+        }
+        check::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1).await;
+    }
+
+    /// OC-R-270, OC-R-274, OC-E-143 — a `seqNo` override is sent as given and leaves the transaction's count as without it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_script_overrides_the_sequence_number() {
+        async fn check<V>(version: OcppVersion)
+        where
+            V: ClientVersion<Cs = CsState2x>,
+            V::Action: Clone,
+        {
+            let (_server, mut v, calls, tx) = charging_by_script::<V>(version).await;
+            run_script(
+                &mut v,
+                "C_OCPP:Connector(1):TransactionEvent({ seqNo = 99 })",
+            )
+            .await;
+            received(&calls, 3).await;
+            run_script(&mut v, "C_OCPP:Connector(1):TransactionEvent({})").await;
+            let calls = received(&calls, 4).await;
+            assert_eq!(calls[2].1["seqNo"], 99);
+            assert_eq!(calls[3].1["seqNo"], 2);
+            assert_eq!(calls[2].1["transactionInfo"]["transactionId"], tx);
+            assert_eq!(calls[3].1["transactionInfo"]["transactionId"], tx);
+        }
+        check::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1).await;
+    }
+
+    /// OC-R-270, OC-R-278 — an event without `eventType` is sent as `Updated` and keeps the transaction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_script_event_defaults_to_updated() {
+        async fn check<V>(version: OcppVersion)
+        where
+            V: ClientVersion<Cs = CsState2x>,
+            V::Action: Clone,
+        {
+            let (_server, mut v, calls, tx) = charging_by_script::<V>(version).await;
+            run_script(&mut v, "C_OCPP:Connector(1):TransactionEvent()").await;
+            let calls = received(&calls, 3).await;
+            assert_eq!(calls[2].1["eventType"], "Updated");
+            assert_eq!(calls[2].1["transactionInfo"]["transactionId"], tx);
+            assert_eq!(transaction_of(&v).as_deref(), tx.as_str());
+        }
+        check::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1).await;
+    }
+
+    /// Queue a script's `TransactionEvent` for connector 1 with these overrides.
+    fn queue_event<V: ClientVersion>(v: &ClientView<V>, overrides: serde_json::Value) {
+        v.runtime.action_queue.lock().push_back((
+            Scope::evse(1, Some(1)),
+            "TransactionEvent".to_string(),
+            overrides,
+        ));
+    }
+
+    /// OC-E-101, OC-E-144, OC-E-146 — a refused event is logged with its reason and never reaches the message log.
+    #[tokio::test]
+    async fn ut_refused_script_events_are_logged() {
+        let mut v = client_view::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1, 0);
+        charge_2x(&v);
+        queue_event(&v, serde_json::json!({ "eventType": "Started" }));
+        queue_event(&v, serde_json::json!({ "evse": "x" }));
+        ModuleView::refresh(&mut v).await;
+
+        let lines = lines_of(&v.log).await;
+        let started = "TransactionEvent not sent: connector 1 has a running transaction, use StartTransaction to start one";
+        assert!(
+            lines.contains(&(Level::Error, started.to_string())),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|(level, l)| {
+                *level == Level::Error && l.starts_with("TransactionEvent invalid payload: ")
+            }),
+            "{lines:?}"
+        );
+        assert!(v.backend.messages_snapshot().await.is_empty());
+    }
+
+    /// OC-E-145 — an event whose send fails uses up its sequence number, and an `Ended` still ends the transaction.
+    #[tokio::test]
+    async fn ut_offline_script_event_still_counts() {
+        let mut v = client_view::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1, 0);
+        charge_2x(&v);
+        queue_event(&v, serde_json::json!({ "eventType": "Updated" }));
+        ModuleView::refresh(&mut v).await;
+        wait_until_async(
+            "the offline send fails",
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_secs(5),
+            async || {
+                lines_of(&v.log)
+                    .await
+                    .iter()
+                    .any(|(level, l)| {
+                        *level == Level::Error && l.starts_with("TransactionEvent failed:")
+                    })
+                    .then_some(())
+            },
+        )
+        .await;
+        with_state_mut(&v.state, |s| {
+            let c = s.connector_mut(1).expect("default connector");
+            assert_eq!(c.seq_no, 1);
+            assert_eq!(c.transaction_id.as_deref(), Some("tx-1"));
+        });
+
+        queue_event(&v, serde_json::json!({ "eventType": "Ended" }));
+        ModuleView::refresh(&mut v).await;
+        with_state_mut(&v.state, |s| {
+            let c = s.connector_mut(1).expect("default connector");
+            assert_eq!(c.transaction_id, None);
+            assert_eq!(c.status, "Available");
+        });
     }
 }
