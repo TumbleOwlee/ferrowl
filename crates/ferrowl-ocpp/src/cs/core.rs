@@ -11,6 +11,7 @@ use super::Command;
 use super::action_handler::CsActionHandler;
 use crate::action::Version;
 use crate::conn::{Connection, InboundDispatch};
+use crate::cs::FollowUp;
 use crate::error::CallError;
 use crate::log::LogFn;
 
@@ -35,8 +36,8 @@ impl<V: Version, H: CsActionHandler<V>> InboundDispatch<V> for CsDispatch<V, H> 
     fn handle(
         &self,
         action: V::Action,
-    ) -> impl Future<Output = Result<V::Response, CallError>> + Send {
-        self.handler.handle_call(action)
+    ) -> impl Future<Output = (Result<V::Response, CallError>, Option<FollowUp>)> + Send {
+        self.handler.handle_call_with_follow_up(action)
     }
 }
 
@@ -134,6 +135,19 @@ mod tests {
         async fn handle_call(&self, _: Action16) -> Result<Response16, CallError> {
             Err(CallError::new(CallErrorCode::NotImplemented, "unsupported"))
         }
+    }
+
+    /// OC-R-216 — a handler that does not override the follow-up method answers as `handle_call`
+    /// does and adds no follow-up.
+    #[tokio::test]
+    async fn ut_default_follow_up_is_none() {
+        let hb = Action16::Heartbeat(serde_json::from_value(serde_json::json!({})).unwrap());
+        let (answer, follow_up) = Handler.handle_call_with_follow_up(hb).await;
+        assert_eq!(
+            answer.err().map(|e| e.code),
+            Some(CallErrorCode::NotImplemented)
+        );
+        assert!(follow_up.is_none());
     }
 
     /// OC-R-194 — an action that cannot be sent on the connection logs at Error.

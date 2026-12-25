@@ -23,7 +23,7 @@ use crate::error::{Error, WsError};
 use crate::log::LogFn;
 use crate::security::{SelfSignedCache, build_connector};
 
-pub use action_handler::CsActionHandler;
+pub use action_handler::{CsActionHandler, FollowUp};
 pub use command::Command;
 pub use config::Config;
 
