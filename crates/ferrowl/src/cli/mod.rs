@@ -1492,10 +1492,14 @@ mod tests {
     }
 
     #[test]
-    /// CL-R-015 — --exit-on-error exists only on the run subcommand.
-    fn ut_exit_on_error_is_run_only() {
+    /// CL-R-015 — --exit-on-error is accepted only on run and bridge.
+    fn ut_exit_on_error_accepted_on_run_and_bridge() {
         assert!(CliArgs::try_parse_from(["ferrowl", "--exit-on-error"]).is_err());
         assert!(CliArgs::try_parse_from(["ferrowl", "run", "--exit-on-error"]).is_ok());
+        assert!(CliArgs::try_parse_from(["ferrowl", "bridge", "--exit-on-error"]).is_ok());
+        let migrate = ["ferrowl", "migrate", "-i", "a.toml", "-o", "b.toml"];
+        assert!(CliArgs::try_parse_from(migrate).is_ok());
+        assert!(CliArgs::try_parse_from(migrate.into_iter().chain(["--exit-on-error"])).is_err());
     }
 
     #[test]

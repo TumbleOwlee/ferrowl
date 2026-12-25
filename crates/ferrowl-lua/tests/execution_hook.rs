@@ -267,3 +267,21 @@ fn it_call_with_run_past_the_cap_is_aborted() {
     let err = ctx.call_with(&"runaway".to_string(), ()).unwrap_err();
     assert!(err.to_string().contains("execution cap"), "got: {err}");
 }
+
+#[test]
+/// SC-R-048 — a script holding 16 MiB while the execution hook fires runs to completion.
+fn it_large_allocation_is_not_stopped_by_a_memory_ceiling() {
+    let mut ctx = ContextBuilder::<String>::default()
+        .with_stdlib()
+        .with_script(
+            "big".to_string(),
+            // The loop runs past 1,000 instructions, so the hook fires while `s` is held.
+            "local s = string.rep('x', 16 * 1024 * 1024) \
+             for _ = 1, 2000 do end \
+             assert(#s == 16 * 1024 * 1024)",
+        )
+        .build()
+        .expect("context build failed");
+
+    ctx.call(&"big".to_string()).expect("allocation refused");
+}

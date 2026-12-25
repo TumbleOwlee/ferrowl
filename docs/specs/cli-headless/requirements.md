@@ -50,7 +50,7 @@ Per [`../README.md`](../README.md)'s ownership rules, this area does **not** own
 
 **CL-R-047** — `--device` is accepted only on the top-level command, never on `run`.
 
-**CL-R-015** — `--exit-on-error` is accepted only on `run`.
+**CL-R-015** — `--exit-on-error` is accepted only on `run` and `bridge`.
 
 **CL-R-016** — Top-level `--module`/`--session`/`--device`/`--demo` values supplied alongside a `run` (or `migrate`) subcommand do not affect it: the runner reads only the subcommand's own flags.
 

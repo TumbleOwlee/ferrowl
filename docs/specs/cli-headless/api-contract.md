@@ -65,7 +65,7 @@ ferrowl run [--session FILE]... [--module KEY=VAL,...]... [--ocpp KEY=VAL,...]..
 | `--exit-on-error` | (flag) | off | no | exit 3 (after stopping all modules) when a drained line has level Error | CL-R-015, CL-R-031 |
 
 - `--device` **not** available on `run`; use `--module` (CL-R-047).
-- `--exit-on-error` exists **only** on `run` (CL-R-015).
+- `--exit-on-error` exists **only** on `run` and `bridge` (CL-R-015).
 
 ---
 

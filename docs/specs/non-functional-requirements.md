@@ -18,8 +18,6 @@ See [`README.md`](./README.md).
 
 **NF-R-011** — Each Lua sim runs on its own dedicated OS thread, isolated from the tokio runtime and the UI redraw loop, so a slow script cannot stall polling or rendering.
 
-**NF-R-046** — A Lua sim has no execution ceiling; this is a known limitation ([`scripting/edge-cases.md`](./scripting/edge-cases.md)).
-
 **NF-R-067** — No operator action that stops a module — a lifecycle `:` command or a module configuration apply — blocks the TUI's input and redraw loop; it completes asynchronously, and a stop-bearing action's outcome reports into the module's message log rather than its immediate result, the one bounded exception being the tab-close settle of UI-R-316 ([`tui/`](./tui/), UI-R-314, UI-R-315, UI-R-350).
 
 ## Reliability
