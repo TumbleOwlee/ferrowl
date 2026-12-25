@@ -624,6 +624,14 @@ async fn send_triggered<V: ClientVersion>(
         TriggeredMessage::Heartbeat => ("Heartbeat", None),
         TriggeredMessage::MeterValues(connector) => ("MeterValues", Some(connector)),
         TriggeredMessage::StatusNotification(connector) => ("StatusNotification", Some(connector)),
+        TriggeredMessage::TransactionEvent { transaction_id } => {
+            let built = V::triggered_transaction_event(&mut state.write(), &transaction_id);
+            if let Some((scope, mut action)) = built {
+                V::mark_triggered(&mut action);
+                let _ = sender.send_scoped(action, scope).await;
+            }
+            return;
+        }
     };
     let (connection, built) = {
         let s = state.read();

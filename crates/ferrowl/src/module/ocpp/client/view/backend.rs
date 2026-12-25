@@ -3568,19 +3568,27 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-R-220, OC-R-233, OC-E-116 — a trigger is carried out during a pending boot and starts no
-    /// automatic message.
+    /// OC-R-220, OC-R-230, OC-R-233, OC-R-242, OC-E-116 — a trigger is carried out during a pending
+    /// boot and starts no automatic message.
     async fn it_trigger_during_a_pending_boot() {
         check_trigger_during_a_pending_boot::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, |s| {
             s.connectors.truncate(1);
             s.connectors[0].transaction_id = Some(42);
         })
         .await;
+        fn seed_2x(s: &mut CsState2x) {
+            s.connectors.truncate(1);
+            s.connectors[0].transaction_id = Some("tx-1".to_string());
+            s.connectors[0].tx_confirmed = true;
+        }
+        check_trigger_during_a_pending_boot::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1, seed_2x)
+            .await;
+        check_trigger_during_a_pending_boot::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1, seed_2x).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-R-219 — with the automatic boot off a triggered boot is still sent, and no status
-    /// follows it.
+    /// OC-R-219, OC-R-224, OC-R-225, OC-R-230, OC-R-242 — with the automatic boot off a triggered
+    /// boot is still sent, and no status follows it.
     async fn it_triggered_boot_with_the_switch_off() {
         let csms = BootCsms::default();
         let (server, port) = boot_server::<ferrowl_ocpp::V1_6>(csms.clone(), 0).await;
@@ -3621,8 +3629,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-E-109 — a failed triggered boot leaves the status and the time of the next automatic
-    /// boot.
+    /// OC-E-109, OC-E-110 — a failed triggered boot leaves the status and the time of the next
+    /// automatic boot.
     async fn it_failed_triggered_boot_keeps_the_retry_time() {
         let csms = BootCsms::default();
         csms.boots.lock().extend([
@@ -3654,7 +3662,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-E-123 — a triggered heartbeat does not move the time of the next automatic one.
+    /// OC-R-230, OC-R-242, OC-E-123 — a triggered heartbeat is sent and does not move the time of
+    /// the next automatic one.
     async fn it_triggered_heartbeat_keeps_the_cadence() {
         let csms = BootCsms::default();
         csms.boots
@@ -3676,5 +3685,46 @@ mod tests {
         assert_eq!(v.runtime.heartbeat_tick, before);
         refresh_times(&mut v, 1).await;
         assert_eq!(v.runtime.heartbeat_tick, before + 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-224, OC-R-230, OC-R-241, OC-R-242, OC-E-116 — after an accepted boot a triggered one is
+    /// sent and followed by the statuses, and a triggered heartbeat is sent.
+    async fn it_trigger_after_an_accepted_boot() {
+        async fn check<V: ClientVersion>(version: OcppVersion, reason: Option<&str>)
+        where
+            V::Action: Clone,
+        {
+            let csms = BootCsms::default();
+            let (server, port) = boot_server::<V>(csms.clone(), 0).await;
+            let mut v = client_view::<V>(version, port);
+            let connectors = v.with_state(|s| s.connector_count());
+            connect(&mut v).await;
+            drive(&mut v, "every connector is reported", |v| {
+                registration_label(v) == "Accepted"
+                    && count_calls(&csms, "StatusNotification") >= connectors
+            })
+            .await;
+            drive_for(&mut v, 50).await;
+
+            let payload = serde_json::json!({ "requestedMessage": "BootNotification" });
+            assert_eq!(trigger(&server, payload).await, "Accepted");
+            wait_calls(&csms, "BootNotification", 2).await;
+            wait_calls(&csms, "StatusNotification", 2 * connectors).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(count_calls(&csms, "BootNotification"), 2);
+            assert_eq!(count_calls(&csms, "StatusNotification"), 2 * connectors);
+            let boots = payloads(&csms, "BootNotification");
+            assert_eq!(boots[1]["reason"].as_str(), reason);
+
+            let payload = serde_json::json!({ "requestedMessage": "Heartbeat" });
+            assert_eq!(trigger(&server, payload).await, "Accepted");
+            wait_calls(&csms, "Heartbeat", 1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(count_calls(&csms, "Heartbeat"), 1);
+        }
+        check::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, None).await;
+        check::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1, Some("Triggered")).await;
+        check::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1, Some("Triggered")).await;
     }
 }

@@ -10,6 +10,10 @@ pub enum TriggeredMessage {
     Heartbeat,
     MeterValues(ConnectorRef),
     StatusNotification(ConnectorRef),
+    /// 2.x only. The ID alone finds the connector that holds the transaction.
+    TransactionEvent {
+        transaction_id: String,
+    },
 }
 
 impl TriggeredMessage {

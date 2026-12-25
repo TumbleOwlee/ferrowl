@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use parking_lot::RwLock;
 
 use crate::module::ocpp::action_dialog::ActionSpec;
-use crate::module::ocpp::client::backend::{Messages, OcppSender};
+use crate::module::ocpp::client::backend::{Messages, OcppSender, rfc3339_now};
 use crate::module::ocpp::client::handler::CsStateHandler;
 use crate::module::ocpp::client::v2_0_1::state::CsState;
 use crate::module::ocpp::client::v2_common as common;
@@ -18,9 +18,22 @@ use crate::module::ocpp::client::view::{
 };
 use crate::module::ocpp::config::device::ConnectorRef;
 use crate::module::ocpp::scope::Scope;
+use ferrowl_ocpp::v2_0_1::datatypes::meter_value::MeterValueType;
+use ferrowl_ocpp::v2_0_1::datatypes::transaction::TransactionType;
 use ferrowl_ocpp::v2_0_1::enumerations::boot_reason::BootReasonEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::reading_context::ReadingContextEnumType;
+use ferrowl_ocpp::v2_0_1::enumerations::transaction_event::TransactionEventEnumType;
+use ferrowl_ocpp::v2_0_1::enumerations::trigger_reason::TriggerReasonEnumType;
+use ferrowl_ocpp::v2_0_1::messages::transaction_event::TransactionEventRequest;
 use ferrowl_ocpp::{Action201, V2_0_1, Version};
+
+fn mark_samples(meter_value: &mut [MeterValueType]) {
+    for value in meter_value {
+        for sample in &mut value.sampled_value {
+            sample.context = Some(ReadingContextEnumType::Trigger);
+        }
+    }
+}
 
 impl ClientVersion for V2_0_1 {
     type Cs = CsState;
@@ -128,15 +141,38 @@ impl ClientVersion for V2_0_1 {
     fn mark_triggered(action: &mut Self::Action) {
         match action {
             Action201::BootNotification(req) => req.reason = BootReasonEnumType::Triggered,
-            Action201::MeterValues(req) => {
-                for value in &mut req.meter_value {
-                    for sample in &mut value.sampled_value {
-                        sample.context = Some(ReadingContextEnumType::Trigger);
-                    }
-                }
+            Action201::MeterValues(req) => mark_samples(&mut req.meter_value),
+            Action201::TransactionEvent(req) => {
+                mark_samples(req.meter_value.as_deref_mut().unwrap_or_default())
             }
             _ => {}
         }
+    }
+
+    fn triggered_transaction_event(
+        s: &mut CsState,
+        transaction_id: &str,
+    ) -> Option<(Scope, Action201)> {
+        let c = s
+            .connectors
+            .iter_mut()
+            .find(|c| c.transaction_id.as_deref() == Some(transaction_id))?;
+        let seq_no = c.next_seq();
+        let meter_value = serde_json::from_value(c.meter_value_json()).ok();
+        let event = Action201::TransactionEvent(Box::new(TransactionEventRequest {
+            event_type: TransactionEventEnumType::Updated,
+            meter_value,
+            seq_no,
+            timestamp: rfc3339_now().parse().expect("rfc3339_now returns RFC 3339"),
+            trigger_reason: TriggerReasonEnumType::Trigger,
+            transaction_info: TransactionType {
+                charging_state: Some(c.charging_state.into()),
+                transaction_id: transaction_id.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        Some((Scope::evse(c.evse_id, None), event))
     }
 
     fn state_payload(s: &CsState, name: &str, scope: Scope) -> serde_json::Value {
