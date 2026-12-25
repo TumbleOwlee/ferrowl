@@ -7,22 +7,22 @@ main_branch = "main"
 tracker = "github"
 ci = "github"
 
-# One full set per tree, the same steps CI runs: fmt, clippy, the workspace
-# tests, the coverage floor (NF-R-055) and cargo-deny. No
-# `cargo check` step: clippy type-checks the same crates.
 [[gauntlet.step]]
 name = "fmt"
 cmd = ["cargo", "fmt", "--check"]
+at = ["push", "review"]
 timeout = "15m"
 
 [[gauntlet.step]]
 name = "clippy"
 cmd = ["cargo", "clippy", "--workspace", "--", "-D", "warnings"]
+at = ["push", "review"]
 timeout = "15m"
 
 [[gauntlet.step]]
 name = "test"
-cmd = ["cargo", "test", "--workspace"]
+cmd = ["cargo", "test", "{crates}"]
+at = ["review"]
 timeout = "30m"
 
 [[gauntlet.step]]
@@ -35,6 +35,12 @@ coverage = "llvm-cov"
 name = "deny"
 cmd = ["cargo", "deny", "check"]
 timeout = "15m"
+
+[[test.command]]
+run = ["cargo", "test", "--workspace", "--", "{test}"]
+failed = '^test (?:\S+::)?{test}(?: - should panic)? \.\.\. FAILED$'
+files = ["**/*.rs"]
+declare = '^\s*(?:async )?fn (?P<name>(?:ut|it)_\w+)\('
 
 [viewer]
 command = ["glow"]
