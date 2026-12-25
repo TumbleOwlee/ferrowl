@@ -90,6 +90,9 @@ pub struct OcppSetupDialog {
     /// client redial (OC-R-048) or server bind retry (OC-R-083). Shown for every role.
     #[focus]
     pub reconnect: Widget<SelectionState<ReconnectChoice>, Selection<ReconnectChoice>>,
+    /// Send `BootNotification` automatically after each connection (OC-R-217). Client role only.
+    #[focus(when = {self.role.get_value() == OcppRole::Client})]
+    pub auto_boot: Widget<SelectionState<ReconnectChoice>, Selection<ReconnectChoice>>,
     /// Read-only display, derived from `tls_level` alone (OC-R-127): `wss://` whenever the
     /// selector is not `Off`, `ws://` when it is. Not a focusable field — the derive-generated
     /// focus cycle skips it, and its selection is written by `sync_tls` on every render/event
@@ -211,6 +214,11 @@ impl OcppSetupDialog {
                 vec![ReconnectChoice::On, ReconnectChoice::Off],
                 &selection_style,
             ))
+            .auto_boot(selection(
+                ("Auto Boot", HorizontalAlignment::Right),
+                vec![ReconnectChoice::On, ReconnectChoice::Off],
+                &selection_style,
+            ))
             .tls_level(selection(
                 "TLS",
                 vec![TlsLevel::Off, TlsLevel::Tls, TlsLevel::MutualTls],
@@ -272,6 +280,9 @@ impl OcppSetupDialog {
         d.reconnect
             .state
             .set_selection(if spec.reconnect.unwrap_or(true) { 0 } else { 1 });
+        d.auto_boot
+            .state
+            .set_selection(if spec.auto_boot.unwrap_or(true) { 0 } else { 1 });
 
         let level = TlsLevel::from_config(&spec.security, spec.role);
         d.tls_level.state.set_selection(level.index());
@@ -355,6 +366,7 @@ impl OcppSetupDialog {
         let level = self.tls_level.get_value();
         let is_client = role == OcppRole::Client;
         let is_server = role == OcppRole::Server;
+        let auto_boot = is_client.then(|| self.auto_boot.state.get_value() == ReconnectChoice::On);
         // `extract()` never reads `self.tls`'s own `role`/`level` (it's a uniform read of
         // raw text/toggle state, regardless of what's currently focusable/visible), so this
         // read-only path needs no `sync()` call first — unlike `render`/`handle_events`,
@@ -398,7 +410,7 @@ impl OcppSetupDialog {
             path,
             timeout_ms: None,
             reconnect,
-            auto_boot: None,
+            auto_boot,
             security,
         })
     }
@@ -647,7 +659,7 @@ impl OcppSetupDialog {
         let show_skip_verify_row = self.tls.show_skip_verify_row();
         let show_peer_verify_row = self.tls.show_peer_verify_row();
 
-        // border(2) + inner margin(2) + name(3) + config path(3) + version|role|reconnect(3)
+        // border(2) + inner margin(2) + name(3) + config path(3) + version|role|reconnect|auto boot(3)
         // + protocol|ip|port|path(3) + the TLS + Basic Auth row(3) + keybinds(1), plus the error
         // box (3), the headers add-inputs (3, client role only), the headers table itself (7 =
         // border(2) + header(1) + 4 rows, only once `extra_headers` is non-empty), the
@@ -695,7 +707,7 @@ impl OcppSetupDialog {
         let rows = Layout::vertical([
             Constraint::Length(3),                     // 0: name
             Constraint::Length(3),                     // 1: config path
-            Constraint::Length(3), // 2: version | role | reconnect (client only)
+            Constraint::Length(3), // 2: version | role | reconnect | auto boot (client only)
             Constraint::Length(3), // 3: protocol | ip | port | path
             Constraint::Length(headers_table_height), // 4: headers table (client only, non-empty)
             Constraint::Length(headers_inputs_height), // 5: header name | value add-inputs
@@ -709,7 +721,11 @@ impl OcppSetupDialog {
 
         render_field!(self, name, rows[0], buf);
         render_field!(self, config_path, rows[1], buf);
-        render_row!(self, rows[2], buf; version, role, reconnect);
+        if self.role.get_value() == OcppRole::Client {
+            render_row!(self, rows[2], buf; version, role, reconnect, auto_boot);
+        } else {
+            render_row!(self, rows[2], buf; version, role, reconnect);
+        }
 
         if self.path_hidden() {
             // No URL path for the server role — let ip take the freed space.
@@ -1072,6 +1088,70 @@ mod tests {
         assert_eq!(dialog.reconnect.state.get_value(), ReconnectChoice::Off);
         let resolved = dialog.resolve().expect("valid client config");
         assert_eq!(resolved.reconnect, Some(false));
+    }
+
+    #[test]
+    /// OC-R-217 — the client's `Auto Boot` toggle opens `On` and resolves into the spec.
+    fn ut_auto_boot_toggle_resolves_for_client() {
+        let mut d = OcppSetupDialog::new(); // Client by default
+        set_input(&mut d.name, "cs-1");
+        let spec = d.resolve().expect("valid client config");
+        assert_eq!(spec.auto_boot, Some(true));
+        d.auto_boot.state.set_selection(1); // Off
+        let spec = d.resolve().expect("valid client config");
+        assert_eq!(spec.auto_boot, Some(false));
+    }
+
+    #[test]
+    /// OC-R-217 — editing an existing client spec prefills the `Auto Boot` toggle from the spec.
+    fn ut_edit_prefills_auto_boot_off() {
+        let spec = OcppSpec {
+            name: "cs-1".into(),
+            version: OcppVersion::V1_6,
+            role: OcppRole::Client,
+            protocol: OcppProtocol::Ws,
+            ip: "127.0.0.1".into(),
+            port: 9000,
+            path: String::new(),
+            timeout_ms: None,
+            reconnect: None,
+            auto_boot: Some(false),
+            security: OcppSecurityConfig::default(),
+        };
+        let dialog = OcppSetupDialog::edit(&spec, "device.toml", &[]);
+        assert_eq!(dialog.auto_boot.state.get_value(), ReconnectChoice::Off);
+        let resolved = dialog.resolve().expect("valid client config");
+        assert_eq!(resolved.auto_boot, Some(false));
+    }
+
+    #[test]
+    /// OC-R-217 — the `Auto Boot` toggle is rendered and focusable for the client role only.
+    fn ut_auto_boot_hidden_for_server_role() {
+        for server in [false, true] {
+            let mut d = OcppSetupDialog::new();
+            set_input(&mut d.name, "cs-1");
+            if server {
+                d.role.state.set_selection(1);
+            }
+
+            let area = Rect::new(0, 0, 100, 60);
+            let mut buf = Buffer::empty(area);
+            d.render(area, &mut buf);
+            assert_eq!(buffer_text(&buf).contains("Auto Boot"), !server);
+
+            d.set_focused(true);
+            let mut visited = false;
+            for _ in 0..20 {
+                d.focus_next();
+                visited |= d.focus == OcppSetupDialogFocus::AutoBoot;
+            }
+            assert_eq!(visited, !server);
+
+            if server {
+                let spec = d.resolve().expect("valid server config");
+                assert_eq!(spec.auto_boot, None);
+            }
+        }
     }
 
     #[test]
@@ -2547,6 +2627,7 @@ mod tests {
             ("version", dialog.version.state.is_focused()),
             ("role", dialog.role.state.is_focused()),
             ("reconnect", dialog.reconnect.state.is_focused()),
+            ("auto_boot", dialog.auto_boot.state.is_focused()),
             ("protocol", dialog.protocol.state.is_focused()),
             ("ip", dialog.ip.state.is_focused()),
             ("port", dialog.port.state.is_focused()),

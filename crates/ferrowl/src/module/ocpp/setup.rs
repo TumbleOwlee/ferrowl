@@ -143,6 +143,32 @@ mod tests {
     }
 
     #[test]
+    /// OC-E-105 — a setup naming an existing device file takes `auto_boot` from the file, not
+    /// from the dialog.
+    fn ut_existing_device_file_keeps_its_auto_boot() {
+        use crate::convert::{Converter, FileType};
+
+        let dir = ferrowl_test_support::reserve_temp_dir("ferrowl_ocpp_setup");
+        let path = dir.join("device.toml");
+        let path = path.to_str().unwrap();
+        let file = OcppDeviceConfig {
+            auto_boot: Some(false),
+            ..Default::default()
+        };
+        Converter::save(&file, path, FileType::Toml).expect("save");
+
+        let mut spec = base_spec(OcppProtocol::Ws);
+        spec.auto_boot = Some(true);
+        let device = build_device(&OcppSetupDialog::new(), &spec, path);
+        assert_eq!(device.auto_boot, Some(false));
+        let module = OcppModuleSpec::from_spec(&spec, path);
+        assert_eq!(
+            OcppSpec::from_parts(&module, &device).auto_boot,
+            Some(false)
+        );
+    }
+
+    #[test]
     /// A ws setup preserves the loaded security config on resolve.
     fn ut_ws_preserves_loaded_security() {
         let mut loaded = OcppDeviceConfig {
@@ -256,13 +282,13 @@ mod tests {
             sv.handle_events(KeyModifiers::NONE, KeyCode::Char(c));
         }
 
-        // Tab from Name to HeaderNameInput: ConfigPath, Version, Role, Reconnect, Ip, Port,
-        // Path, then HeaderNameInput — 8 hops (fresh dialog defaults to ws/client, headers
+        // Tab from Name to HeaderNameInput: ConfigPath, Version, Role, Reconnect, AutoBoot, Ip,
+        // Port, Path, then HeaderNameInput — 9 hops (fresh dialog defaults to ws/client, headers
         // table hidden while empty; Protocol is a derived read-only display, not in the focus
         // cycle, OC-R-127). `SetupView` routes Tab via `focus_next`, not through
         // `handle_events` (the app shell calls it directly on a Tab key — see `close_requested`'s
         // sibling methods on this trait), so drive focus that way here too.
-        for _ in 0..8 {
+        for _ in 0..9 {
             sv.focus_next();
         }
         for c in "X-Tenant".chars() {
