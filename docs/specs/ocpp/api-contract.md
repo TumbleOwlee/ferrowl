@@ -201,6 +201,7 @@ Dialed/advertised URL: `{protocol}://{ip}:{port}{path}` (OC-R-043). Charge-point
 | `connectors` | list of `ConnectorRef` | empty | **client only**: connector-table seed. Empty = CS-level only. Unbounded | OC-R-057, OC-R-081 |
 | `config` | list of `ConfigKeyDef` | empty | **client only**: persisted configuration/variable key store. Empty = built-in defaults | OC-R-057, OC-R-081 |
 | `extra_headers` | list of `HeaderDef` | empty | **client only**: extra HTTP headers on the WebSocket upgrade, in addition to the client's own. OC-R-117–119 | OC-R-117, OC-R-152, OC-R-153, OC-R-118, OC-R-119 |
+| `auto_boot` | optional bool | `true` when unset | **client only**: automatic `BootNotification` after each connection | OC-R-216 |
 | `model` | optional string | unset | **client only**: CS boot identity model, seeded/written like `connectors`/`config` | OC-R-103, OC-R-140 |
 | `vendor` | optional string | unset | **client only**: CS boot identity vendor | OC-R-103 |
 | `firmware_version` | optional string | unset | **client only**: CS boot identity firmware version | OC-R-103 |

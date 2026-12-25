@@ -123,8 +123,9 @@ State split by level, shared between the view, the inbound handler, and the Lua 
 | model, vendor, firmware version, serial number | `Model`, `Vendor`, `Firmware Version`, `Serial Number` | boot identity, sent in `BootNotification` | OC-R-057, OC-R-103, SC-R-085 |
 | ICCID, IMSI, meter serial number, meter type (1.6 only) | `ICCID`, `IMSI`, `Meter Serial Number`, `Meter Type` | optional identity, sent in `BootNotification` only when non-empty; no 2.x equivalent | OC-R-104, OC-R-142, SC-R-085 |
 | configuration / variable store | — | list of `(key, value, readonly)`; answers `GetConfiguration` (1.6) / `GetVariables` (2.x), mutated by `ChangeConfiguration` / `SetVariables`. Seeded from the device config, or the version's built-in defaults when empty | OC-R-057, OC-R-066 |
-| heartbeat interval | — | seconds, from the CSMS's `BootNotification` response. Unset until a boot round-trips | OC-R-057 |
+| heartbeat interval | — | seconds, from the CSMS's latest `Accepted` `BootNotification` response. Unset until then | OC-R-057, OC-R-060 |
 | reservation | `Reserved RFID`, `Reservation ID` | id tag + reservation id of a charge-point-wide reservation | OC-R-057, SC-R-085 |
+| registration status | `Registration Status` | `Accepted`, `Pending` or `Rejected` from the latest `BootNotification` answer on the current connection, `None` without one. Read-only | OC-R-214, OC-R-215, OC-R-218, SC-R-085 |
 | connectors | — | one or more connector states | OC-R-057 |
 
 ### Connector level

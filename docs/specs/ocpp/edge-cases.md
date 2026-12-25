@@ -125,7 +125,7 @@
 | **OC-E-075** | Configuration write to a read-only key | rejected |
 | **OC-E-076** | Configuration write to an unknown key | **creates** it as writable |
 | **OC-E-077** | Configuration read naming unknown keys | known ones returned; unknown listed as unknown |
-| **OC-E-078** | BootNotification response with interval `0` or none | treated as unset: 30 s heartbeat |
+| **OC-E-078** | `Accepted` BootNotification response with interval `0` or none | treated as unset: 30 s heartbeat |
 | **OC-E-079** | Heartbeat interval below 1 s | clamped to 1 s |
 | **OC-E-083** | 1.6 ICCID/IMSI/meter serial/meter type left empty | omitted from `BootNotification` entirely, not sent as an empty string (wire field requires length ≥ 1 when present) |
 | **OC-E-098** | 2.x charging state set while the client is disconnected | the value is kept and nothing is sent. A send attempted while offline fails as any offline send does (OC-R-201) |
@@ -133,6 +133,13 @@
 | **OC-E-100** | 2.x client with no connector opens the `TransactionEvent` send dialog | the template keeps its fixed `chargingState` `Charging`, because no connector state exists to prefill it from (OC-R-207) |
 | **OC-E-101** | `C_OCPP` raw `TransactionEvent` with a `transactionInfo` override | the override is a scalar (SC-R-042) and replaces the prefilled object, so the send fails as an invalid payload (OC-R-209) |
 | **OC-E-102** | 2.x EVSE with several connectors | the operator's charging state edit, the send dialog prefill and every client-built `TransactionEvent` for any of its connectors use the charging state of the EVSE's first connector, as the status edit and the transaction shortcuts do. A `C_OCPP` `Connector(id):Set` still writes connector `id` (OC-R-198, OC-R-207, OC-R-209) |
+| **OC-E-103** | `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | the registration status stays unchanged (OC-R-214) |
+| **OC-E-104** | `C_OCPP` `Set` of `Registration Status` | raises the error for a field that is not settable, and the status stays unchanged (OC-R-215) |
+| **OC-E-105** | A client is created in the setup dialog from an existing device config file | it takes `auto_boot` from the file, and the `Auto Boot` toggle has no effect (OC-R-217) |
+| **OC-E-106** | 2.x EVSE with several connectors, `BootNotification` answered `Accepted` | each connector gets its own `StatusNotification` with its own connector id and status (OC-R-213) |
+| **OC-E-107** | `StatusNotification` or `MeterValues` sent through `C_OCPP` `Connector(id)` on a 2.x EVSE with several connectors | reports the connector with that connector id, not the EVSE's first connector |
+| **OC-E-108** | An automatic `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | the CS sends the next one 30 s after the failure (OC-R-211) |
+| **OC-E-109** | An operator's or a script's `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | it does not move the time of the next automatic one (OC-R-211) |
 
 ---
 
