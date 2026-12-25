@@ -5,11 +5,13 @@
 use std::time::Instant;
 
 use crate::app::Level;
-use crate::module::ocpp::client::backend::{DEFAULT_HEARTBEAT_SECS, TICKS_PER_SEC};
+use crate::module::ocpp::client::backend::{
+    DEFAULT_HEARTBEAT_SECS, TICKS_PER_SEC, take_boot_answer,
+};
 use crate::module::ocpp::client::lua_sim::{
     ClientFields, merge_overrides, run_client_script_once, run_client_sim,
 };
-use crate::module::ocpp::client::registration::{BootAnswer, RegistrationStatus};
+use crate::module::ocpp::client::registration::RegistrationStatus;
 use crate::module::ocpp::config::device::{ConfigKeyDef, OcppDeviceConfig};
 use crate::module::ocpp::config::session::OcppRole;
 use crate::module::ocpp::lock::{HasState, with_state, with_state_mut};
@@ -143,6 +145,8 @@ impl<V: ClientVersion> ClientView<V> {
     }
 
     fn make_handler(&self) -> V::Handler {
+        let auto_boot = self.spec.auto_boot.unwrap_or(true);
+        self.with_state_mut(|s| s.registration_mut().set_auto_boot(auto_boot));
         V::handler(
             self.backend.online_handle(),
             self.backend.messages_handle(),
@@ -326,7 +330,6 @@ impl<V: ClientVersion> ClientView<V> {
         // `TransactionEvent(Started)`) is followed by a coupled `StatusNotification` once the
         // start is acknowledged.
         let is_tx_start = name == "StartTransaction" || started_tx.is_some();
-        let auto_boot = self.spec.auto_boot.unwrap_or(true);
         // OC-R-215, OC-E-106: a stop is followed by the status whether or not the CSMS accepts it.
         let is_tx_end = name == "StopTransaction"
             || (name == "TransactionEvent"
@@ -351,26 +354,10 @@ impl<V: ClientVersion> ClientView<V> {
                         V::apply_post_send(s, &name, scope, started_tx.as_deref(), &response);
                     });
                     if let Some(connection) = boot_connection {
-                        let accepted = with_state_mut(&state, |s| {
-                            let registration = s.registration_mut();
-                            match BootAnswer::from_response(&response) {
-                                Some(answer) => {
-                                    registration.answered(connection, answer, Instant::now())
-                                }
-                                None => {
-                                    if automatic_boot {
-                                        registration.boot_failed(connection, Instant::now());
-                                    }
-                                    false
-                                }
-                            }
-                        });
-                        if accepted && auto_boot {
-                            crate::module::ocpp::client::backend::send_connector_statuses(
-                                sender.clone(),
-                                &state,
-                            )
-                            .await;
+                        let known =
+                            take_boot_answer(sender.clone(), &state, connection, &response).await;
+                        if !known && automatic_boot {
+                            automatic_boot_failed(&state, boot_connection);
                         }
                     }
                     if is_tx_start || is_tx_end {
@@ -401,6 +388,10 @@ impl<V: ClientVersion> ClientView<V> {
         });
     }
 
+    fn discard_charging_profiles(&self) {
+        self.with_state_mut(ClientState::discard_charging_profiles);
+    }
+
     pub(super) fn refresh_impl<'a>(&'a mut self) -> RefreshFuture<'a> {
         Box::pin(async move {
             // UI-R-314/UI-R-315/UI-R-350 — a deferred stop-bearing lifecycle command or applied
@@ -411,6 +402,7 @@ impl<V: ClientVersion> ClientView<V> {
             {
                 match self.pending_lifecycle.take() {
                     Some(PendingLifecycle::Stop) => {
+                        self.discard_charging_profiles();
                         let (level, msg) = match stop_result {
                             Ok(()) => (Level::Info, "Disconnected".to_string()),
                             // OC-R-102 — a stop failure logs at Error.
@@ -429,6 +421,7 @@ impl<V: ClientVersion> ClientView<V> {
                                 .await
                                 .write(Level::Error, &format!("Reconnect: stop failed: {e}"));
                         }
+                        self.discard_charging_profiles();
                         let handler = self.make_handler();
                         let (level, msg) = match self
                             .backend
@@ -495,6 +488,7 @@ impl<V: ClientVersion> ClientView<V> {
                                         }
                                     }
                                     Some(MergedCommand::Stop) => {
+                                        self.discard_charging_profiles();
                                         let (level, msg) = match stop_error {
                                             None => (Level::Info, "Disconnected".to_string()),
                                             Some(e) => {
@@ -510,6 +504,9 @@ impl<V: ClientVersion> ClientView<V> {
                                         });
                                     }
                                     Some(cmd @ (MergedCommand::Start | MergedCommand::Restart)) => {
+                                        if matches!(cmd, MergedCommand::Restart) {
+                                            self.discard_charging_profiles();
+                                        }
                                         let handler = self.make_handler();
                                         let (level, msg) = match (
                                             self.backend
@@ -803,6 +800,7 @@ impl<V: ClientVersion> ClientView<V> {
                     // `refresh()` to ever observe — logged, never returned as `:stop`'s own
                     // immediate result (UI-R-315).
                     Err(e) => {
+                        self.discard_charging_profiles();
                         self.log
                             .write()
                             .await
@@ -830,6 +828,7 @@ impl<V: ClientVersion> ClientView<V> {
                     // Nothing was running: run the follow-up start immediately — there is no
                     // in-flight task `poll_stop()` could ever resolve.
                     Err(ferrowl_ocpp::Error::NotRunning) => {
+                        self.discard_charging_profiles();
                         let handler = self.make_handler();
                         match self
                             .backend
@@ -904,10 +903,14 @@ mod tests {
     use super::*;
     use crate::module::ocpp::client::backend::Dir;
     use crate::module::ocpp::client::backend::testing::{Calls, Fault, start_csms};
+    use crate::module::ocpp::client::charging::{Assignment, ChargingProfile, Limit};
+    use crate::module::ocpp::client::registration::BootAnswer;
     use crate::module::ocpp::client::v2_0_1::state::CsState as CsState2x;
     use crate::module::ocpp::config::session::{OcppProtocol, OcppRole, OcppSpec, OcppVersion};
     use crate::module::view::ModuleView;
     use ferrowl_ocpp::csms::{self, CsmsActionHandler};
+    use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType;
+    use ferrowl_ocpp::v2_1::enumerations::charging_rate_unit::ChargingRateUnitEnumType;
 
     /// No-op log sink for the CSMS side, mirroring `ferrowl-ocpp/tests/ws_loopback_v16.rs::sink`.
     fn sink() -> impl ferrowl_ocpp::LogFn + Clone {
@@ -3931,5 +3934,413 @@ mod tests {
             assert_eq!(c.transaction_id, None);
             assert_eq!(c.status, "Available");
         });
+    }
+
+    fn default_limit_profile() -> ChargingProfile {
+        ChargingProfile {
+            id: 1,
+            assignment: Assignment::General {
+                purpose: ChargingProfilePurposeEnumType::TxDefaultProfile,
+                id: 1,
+            },
+            stack_level: 0,
+            start_ms: 0,
+            duration_s: None,
+            valid_from_ms: None,
+            valid_to_ms: None,
+            limit: Limit {
+                value: 16.0,
+                unit: ChargingRateUnitEnumType::A,
+            },
+        }
+    }
+
+    /// The two station states a view holds, so one test body covers every version.
+    trait InstallProfile: ClientState {
+        fn install_default_limit(&mut self);
+    }
+
+    impl InstallProfile for crate::module::ocpp::client::v1_6::state::CsState {
+        fn install_default_limit(&mut self) {
+            self.profiles.install(default_limit_profile());
+        }
+    }
+
+    impl InstallProfile for CsState2x {
+        fn install_default_limit(&mut self) {
+            self.profiles.install(default_limit_profile());
+        }
+    }
+
+    fn install_default_limit<V: ClientVersion>(v: &ClientView<V>)
+    where
+        V::Cs: InstallProfile,
+    {
+        v.with_state_mut(InstallProfile::install_default_limit);
+    }
+
+    fn has_default_limit<V: ClientVersion>(v: &ClientView<V>) -> bool {
+        match v.with_state(|s| s.conn_get_field(0, "Default Charge Limit")) {
+            Some(ferrowl_lua::module::ValueType::Float(limit)) => {
+                assert_eq!(limit, 16.0);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// OC-R-268 — a `:stop` and a `:restart` of a connected station discard the stored profiles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_stop_and_restart_discard_profiles() {
+        async fn check<V: ClientVersion>(version: OcppVersion)
+        where
+            V::Action: Clone,
+            V::Cs: InstallProfile,
+        {
+            let (_server, mut v, _calls) = connected_view::<V>(version, Fault::None, None).await;
+            install_default_limit(&v);
+            assert!(has_default_limit(&v));
+            v.handle_command("stop").await;
+            settle_view(&mut v).await;
+            assert!(!has_default_limit(&v), "stop");
+
+            connect(&mut v).await;
+            install_default_limit(&v);
+            v.handle_command("restart").await;
+            settle_view(&mut v).await;
+            assert!(!has_default_limit(&v), "restart");
+            v.backend.stop().await.expect("cleanup stop");
+        }
+        check::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6).await;
+        check::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1).await;
+    }
+
+    /// OC-R-268 — `:stop` and `:restart` discard the stored profiles with no task running too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ut_stop_and_restart_without_connection_discard_profiles() {
+        let guard = reserve_tcp_port();
+        let port = guard.port();
+        let _listener = guard.into_listener();
+        let mut v = client_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, port);
+        v.spec.timeout_ms = Some(60_000);
+
+        install_default_limit(&v);
+        v.handle_command("stop").await;
+        assert!(!has_default_limit(&v), "stop");
+
+        install_default_limit(&v);
+        v.handle_command("restart").await;
+        assert!(!has_default_limit(&v), "restart");
+        v.backend.stop().await.expect("cleanup stop");
+    }
+
+    /// OC-R-263, OC-R-268 — a `:stop` or `:restart` typed while an edit is pending discards the
+    /// profiles, a `:start` keeps them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ut_stop_or_restart_during_pending_edit_discards_profiles() {
+        for (command, kept) in [("stop", false), ("restart", false), ("start", true)] {
+            let mut p = pending_apply(|_| {}).await;
+            install_default_limit(&p.v);
+            p.v.handle_command(command).await;
+            settle_view(&mut p.v).await;
+            assert_eq!(has_default_limit(&p.v), kept, "{command}");
+            p.v.backend.stop().await.expect("cleanup stop");
+        }
+    }
+
+    /// OC-R-263 — an edit applied in place keeps the stored profiles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_edit_in_place_keeps_profiles() {
+        let (_server, mut v, _calls) =
+            connected_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, Fault::None, None).await;
+        install_default_limit(&v);
+        let mut edited = v.spec.clone();
+        edited.timeout_ms = Some(1500);
+        v.deferred.setup = Some((edited, String::new(), Vec::new()));
+        v.refresh().await;
+        settle_view(&mut v).await;
+        assert_eq!(v.spec.timeout_ms, Some(1500));
+        assert!(has_default_limit(&v));
+        v.backend.stop().await.expect("cleanup stop");
+    }
+
+    /// OC-E-141 — an edit that replaces a pending `:stop` or `:restart` keeps the profiles. One
+    /// thread, so the task cannot end before the edit is applied.
+    #[tokio::test]
+    async fn ut_edit_over_pending_stop_or_restart_keeps_profiles() {
+        for command in ["stop", "restart"] {
+            let (_server, mut v, _calls) =
+                connected_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, Fault::None, None).await;
+            install_default_limit(&v);
+            v.handle_command(command).await;
+            assert!(v.lifecycle_pending());
+            let mut edited = v.spec.clone();
+            edited.timeout_ms = Some(1500);
+            v.deferred.setup = Some((edited, String::new(), Vec::new()));
+            v.refresh().await;
+            settle_view(&mut v).await;
+            assert_eq!(v.spec.timeout_ms, Some(1500));
+            assert!(has_default_limit(&v), "{command}");
+            v.backend.stop().await.expect("cleanup stop");
+        }
+    }
+
+    /// OC-R-263 — the stored profiles survive a lost connection and apply after the reconnect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_scenario_profiles_survive_a_lost_connection() {
+        async fn check<V: ClientVersion>(version: OcppVersion)
+        where
+            V::Action: Clone,
+            V::Cs: InstallProfile,
+        {
+            let port = reserve_tcp_port().release();
+            let (server, _) = boot_server::<V>(BootCsms::default(), port).await;
+            let mut v = client_view::<V>(version, port);
+            connect(&mut v).await;
+            drive(&mut v, "the boot is accepted", |v| {
+                registration_label(v) == "Accepted"
+            })
+            .await;
+            install_default_limit(&v);
+
+            server.terminate().await.expect("terminate CSMS");
+            drive(&mut v, "the connection is gone", |v| {
+                registration_label(v) == "None"
+            })
+            .await;
+            assert!(has_default_limit(&v));
+            let (_server, _) = boot_server::<V>(BootCsms::default(), port).await;
+            drive(&mut v, "the boot on the new connection", |v| {
+                registration_label(v) == "Accepted"
+            })
+            .await;
+            assert!(has_default_limit(&v));
+            v.backend.stop().await.expect("cleanup stop");
+        }
+        check::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6).await;
+        check::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1).await;
+    }
+
+    /// Delivers a `TriggerMessage` to the connected client and returns the answered status.
+    async fn trigger<V: ClientVersion>(
+        server: &csms::Server<V>,
+        payload: serde_json::Value,
+    ) -> String
+    where
+        V::Action: Clone,
+    {
+        let conn = wait_until(
+            "CS connection",
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(10),
+            || server.registry().connection_ids().first().copied(),
+        )
+        .await;
+        let action = V::decode_call("TriggerMessage", payload).expect("action decodes");
+        let response = server.call(conn, action).await.expect("call failed");
+        V::encode_response(&response).expect("response encodes")["status"]
+            .as_str()
+            .expect("status")
+            .to_string()
+    }
+
+    /// `seed` leaves one connector and gives it a live transaction.
+    async fn check_trigger_during_a_pending_boot<V: ClientVersion>(
+        version: OcppVersion,
+        seed: fn(&mut V::Cs),
+    ) where
+        V::Action: Clone,
+    {
+        let csms = BootCsms::default();
+        csms.boots
+            .lock()
+            .push_back(BootReply::Answer(boot_body("Pending", 60)));
+        let (server, port) = boot_server::<V>(csms.clone(), 0).await;
+        let mut v = client_view::<V>(version, port);
+        v.with_state_mut(seed);
+        connect(&mut v).await;
+        drive(&mut v, "the boot is deferred", |v| {
+            registration_label(v) == "Pending"
+        })
+        .await;
+        refresh_times(&mut v, 301).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(count_calls(&csms, "MeterValues"), 0);
+        assert_eq!(count_calls(&csms, "Heartbeat"), 0);
+
+        let status = trigger::<V>(
+            &server,
+            serde_json::json!({ "requestedMessage": "MeterValues" }),
+        )
+        .await;
+        assert_eq!(status, "Accepted");
+        wait_calls(&csms, "MeterValues", 1).await;
+        refresh_times(&mut v, 301).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(count_calls(&csms, "MeterValues"), 1);
+        assert_eq!(count_calls(&csms, "Heartbeat"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-220, OC-R-230, OC-R-233, OC-R-242, OC-E-116 — a trigger is carried out during a pending
+    /// boot and starts no automatic message.
+    async fn it_trigger_during_a_pending_boot() {
+        check_trigger_during_a_pending_boot::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, |s| {
+            s.connectors.truncate(1);
+            s.connectors[0].transaction_id = Some(42);
+        })
+        .await;
+        fn seed_2x(s: &mut CsState2x) {
+            s.connectors.truncate(1);
+            s.connectors[0].transaction_id = Some("tx-1".to_string());
+            s.connectors[0].tx_confirmed = true;
+        }
+        check_trigger_during_a_pending_boot::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1, seed_2x)
+            .await;
+        check_trigger_during_a_pending_boot::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1, seed_2x).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-219, OC-R-224, OC-R-225, OC-R-230, OC-R-242 — with the automatic boot off a triggered
+    /// boot is still sent, and no status follows it.
+    async fn it_triggered_boot_with_the_switch_off() {
+        let csms = BootCsms::default();
+        let (server, port) = boot_server::<ferrowl_ocpp::V1_6>(csms.clone(), 0).await;
+        let mut v = client_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, port);
+        v.spec.auto_boot = Some(false);
+        connect(&mut v).await;
+
+        let payload = serde_json::json!({ "requestedMessage": "BootNotification" });
+        assert_eq!(trigger(&server, payload).await, "Accepted");
+        wait_calls(&csms, "BootNotification", 1).await;
+        wait_label(&v, "Accepted").await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(count_calls(&csms, "BootNotification"), 1);
+        assert_eq!(count_calls(&csms, "StatusNotification"), 0);
+    }
+
+    async fn wait_failed_boots<V: ClientVersion>(v: &ClientView<V>, count: usize) {
+        let messages = v.backend.messages_handle();
+        wait_until_async(
+            "the refused boot",
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_secs(10),
+            async || {
+                let failed = messages
+                    .read()
+                    .await
+                    .iter()
+                    .filter(|m| {
+                        m.name == "BootNotification"
+                            && m.direction == Dir::In
+                            && m.ok == Some(false)
+                    })
+                    .count();
+                (failed == count).then_some(())
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-E-109, OC-E-110 — a failed triggered boot leaves the status and the time of the next
+    /// automatic boot.
+    async fn it_failed_triggered_boot_keeps_the_retry_time() {
+        let csms = BootCsms::default();
+        csms.boots.lock().extend([
+            BootReply::Answer(boot_body("Pending", 10)),
+            BootReply::Refuse,
+            BootReply::Refuse,
+        ]);
+        let (server, port) = boot_server::<ferrowl_ocpp::V1_6>(csms.clone(), 0).await;
+        let mut v = client_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, port);
+        connect(&mut v).await;
+        drive(&mut v, "the boot is deferred", |v| {
+            registration_label(v) == "Pending"
+        })
+        .await;
+        let payload = serde_json::json!({ "requestedMessage": "BootNotification" });
+        trigger(&server, payload.clone()).await;
+        wait_failed_boots(&v, 1).await;
+        // Lets the sending task react to the failure.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(registration_label(&v), "Pending");
+        assert!(!boot_due_in(&mut v, 5));
+        assert!(boot_due_in(&mut v, 11));
+
+        // No boot time is set now, so a refused triggered boot must not schedule one.
+        trigger(&server, payload).await;
+        wait_failed_boots(&v, 2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!boot_due_in(&mut v, 3600));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-230, OC-R-242, OC-E-123 — a triggered heartbeat is sent and does not move the time of
+    /// the next automatic one.
+    async fn it_triggered_heartbeat_keeps_the_cadence() {
+        let csms = BootCsms::default();
+        csms.boots
+            .lock()
+            .push_back(BootReply::Answer(boot_body("Accepted", 60)));
+        let (server, port) = boot_server::<ferrowl_ocpp::V1_6>(csms.clone(), 0).await;
+        let mut v = client_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, port);
+        connect(&mut v).await;
+        drive(&mut v, "the boot is accepted", |v| {
+            registration_label(v) == "Accepted"
+        })
+        .await;
+        refresh_times(&mut v, 5).await;
+        let before = v.runtime.heartbeat_tick;
+
+        let payload = serde_json::json!({ "requestedMessage": "Heartbeat" });
+        assert_eq!(trigger(&server, payload).await, "Accepted");
+        wait_calls(&csms, "Heartbeat", 1).await;
+        assert_eq!(v.runtime.heartbeat_tick, before);
+        refresh_times(&mut v, 1).await;
+        assert_eq!(v.runtime.heartbeat_tick, before + 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-224, OC-R-230, OC-R-241, OC-R-242, OC-E-116 — after an accepted boot a triggered one is
+    /// sent and followed by the statuses, and a triggered heartbeat is sent.
+    async fn it_trigger_after_an_accepted_boot() {
+        async fn check<V: ClientVersion>(version: OcppVersion, reason: Option<&str>)
+        where
+            V::Action: Clone,
+        {
+            let csms = BootCsms::default();
+            let (server, port) = boot_server::<V>(csms.clone(), 0).await;
+            let mut v = client_view::<V>(version, port);
+            let connectors = v.with_state(|s| s.connector_count());
+            connect(&mut v).await;
+            drive(&mut v, "every connector is reported", |v| {
+                registration_label(v) == "Accepted"
+                    && count_calls(&csms, "StatusNotification") >= connectors
+            })
+            .await;
+            drive_for(&mut v, 50).await;
+
+            let payload = serde_json::json!({ "requestedMessage": "BootNotification" });
+            assert_eq!(trigger(&server, payload).await, "Accepted");
+            wait_calls(&csms, "BootNotification", 2).await;
+            wait_calls(&csms, "StatusNotification", 2 * connectors).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(count_calls(&csms, "BootNotification"), 2);
+            assert_eq!(count_calls(&csms, "StatusNotification"), 2 * connectors);
+            let boots = payloads(&csms, "BootNotification");
+            assert_eq!(boots[1]["reason"].as_str(), reason);
+
+            let payload = serde_json::json!({ "requestedMessage": "Heartbeat" });
+            assert_eq!(trigger(&server, payload).await, "Accepted");
+            wait_calls(&csms, "Heartbeat", 1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(count_calls(&csms, "Heartbeat"), 1);
+        }
+        check::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, None).await;
+        check::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1, Some("Triggered")).await;
+        check::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1, Some("Triggered")).await;
     }
 }

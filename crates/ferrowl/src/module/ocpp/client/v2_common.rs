@@ -13,13 +13,14 @@
 //! **not** shared — it lives per version in `v2_0_1/inbound.rs` / `v2_1/inbound.rs` (the `Inbound`
 //! impls), which read typed request fields and build typed `rust_ocpp` responses. The
 //! version-independent helpers those impls and the plumbing call (`unknown_evse`, `inbound_scope`,
-//! `clear_limit_by_purpose`, …) live here.
+//! …) live here.
 
 use crate::module::ocpp::client::backend::rfc3339_now;
+use crate::module::ocpp::client::charging::ClearCriteria;
 use crate::module::ocpp::client::config::ConfigKey;
 use crate::module::ocpp::client::lua_sim::merge_overrides;
 use crate::module::ocpp::client::registration::Registration;
-use crate::module::ocpp::client::v2_0_1::state::{ChargingState, CsState};
+use crate::module::ocpp::client::v2_0_1::state::{ChargingState, ConnectorState, CsState};
 use crate::module::ocpp::client::view::{
     ClientState, EditField, EditKind, EditOverlay, NvRowData, PHASE_CHOICES, ResolvedEdit, choice,
     number, parse_id, text_input,
@@ -28,27 +29,6 @@ use crate::module::ocpp::config::device::ConnectorRef;
 use crate::module::ocpp::scope::{Scope, evse_id};
 use ferrowl_lua::module::ValueType;
 use ferrowl_ocpp::Version;
-
-/// Clear the per-purpose charge limit a ClearChargingProfile targets: the field matching `purpose`,
-/// or every per-purpose limit when no purpose criterion is given. An unknown purpose clears nothing.
-pub(crate) fn clear_limit_by_purpose(
-    c: &mut crate::module::ocpp::client::v2_0_1::state::ConnectorState,
-    purpose: Option<&str>,
-) {
-    match purpose {
-        Some("TxProfile") => c.limit = None,
-        Some("TxDefaultProfile") => c.default_limit = None,
-        Some("ChargingStationMaxProfile") => c.max_limit = None,
-        Some("ChargingStationExternalConstraints") => c.external_limit = None,
-        Some(_) => {}
-        None => {
-            c.limit = None;
-            c.default_limit = None;
-            c.max_limit = None;
-            c.external_limit = None;
-        }
-    }
-}
 
 /// The EVSE id an inbound Call targets, from a nested `evse.id` or a top-level `evseId`. A bare
 /// `connectorId` is ignored: in 2.0.1 messages are addressed by EVSE only.
@@ -86,7 +66,15 @@ impl ClientState for CsState {
         self.connectors.clear();
     }
     fn remove_connector_at(&mut self, idx: usize) {
-        self.connectors.remove(idx);
+        let mut removed = self.connectors.remove(idx);
+        removed.end_tx(&mut self.profiles);
+        let id = removed.evse_id;
+        if id != 0 && !self.connectors.iter().any(|c| c.evse_id == id) {
+            self.profiles.clear(&ClearCriteria {
+                target_id: Some(id),
+                ..Default::default()
+            });
+        }
     }
     fn connector_position(&self, connector_id: i64) -> Option<usize> {
         self.connectors
@@ -94,7 +82,9 @@ impl ClientState for CsState {
             .position(|c| c.connector_id == connector_id)
     }
     fn conn_get_field(&self, idx: usize, name: &str) -> Option<ValueType> {
-        self.connectors.get(idx).and_then(|c| c.get_field(name))
+        self.connectors
+            .get(idx)
+            .and_then(|c| self.conn_field(c, name))
     }
     fn cs_get_field_named(&self, name: &str) -> Option<ValueType> {
         self.cs_get_field(name)
@@ -110,8 +100,9 @@ impl ClientState for CsState {
             .collect()
     }
     fn conn_state_rows(&self, idx: usize) -> Vec<NvRowData> {
+        let now_ms = crate::time::now_unix_ms() as i64;
         self.connectors.get(idx).map_or_default(|c| {
-            c.rows()
+            c.rows(&self.limits(c, now_ms))
                 .into_iter()
                 .map(|r| NvRowData {
                     name: r.name,
@@ -120,6 +111,9 @@ impl ClientState for CsState {
                 })
                 .collect()
         })
+    }
+    fn discard_charging_profiles(&mut self) {
+        self.profiles.clear(&ClearCriteria::default());
     }
     fn config(&self) -> &[ConfigKey] {
         &self.config
@@ -406,7 +400,12 @@ pub(crate) fn start_event(s: &mut CsState, scope: Scope) -> serde_json::Value {
     let Some(i) = idx else {
         return serde_json::json!({});
     };
-    let tx = s.connectors[i].start_tx();
+    let CsState {
+        connectors,
+        profiles,
+        ..
+    } = s;
+    let tx = connectors[i].start_tx(profiles);
     let seq = s.connectors[i].next_seq();
     s.connectors[i].status = "Occupied".to_string();
     s.connectors[i].session_energy = 0.0;
@@ -425,10 +424,15 @@ pub(crate) fn start_event(s: &mut CsState, scope: Scope) -> serde_json::Value {
 /// Build a `TransactionEvent(Ended)` for the connector resolved from `scope`, or `None` if idle.
 pub(crate) fn stop_event(s: &mut CsState, scope: Scope) -> Option<serde_json::Value> {
     let i = connector_index(s, scope)?;
-    let c = &mut s.connectors[i];
+    let CsState {
+        connectors,
+        profiles,
+        ..
+    } = s;
+    let c = &mut connectors[i];
     c.transaction_id.as_ref()?;
     let seq = c.next_seq();
-    let tx = c.end_tx()?;
+    let tx = c.end_tx(profiles)?;
     Some(serde_json::json!({
         "eventType": "Ended",
         "timestamp": rfc3339_now(),
@@ -450,9 +454,14 @@ pub(crate) fn script_transaction_event<V: Version>(
     let id = index
         .map(|i| s.connectors[i].connector_id)
         .or(scope.connector);
+    let CsState {
+        connectors,
+        profiles,
+        ..
+    } = s;
     let running = index.and_then(|i| {
-        let tx = s.connectors[i].transaction_id.clone()?;
-        Some((&mut s.connectors[i], tx))
+        let tx = connectors[i].transaction_id.clone()?;
+        Some((&mut connectors[i], tx))
     });
     let name = id.map_or_else(String::new, |id| id.to_string());
     let Some((c, tx)) = running else {
@@ -485,7 +494,7 @@ pub(crate) fn script_transaction_event<V: Version>(
 
     c.next_seq();
     if payload["eventType"] == "Ended" {
-        c.end_tx();
+        c.end_tx(profiles);
         payload["transactionInfo"]["chargingState"] = c.charging_state.as_str().into();
     }
     Ok(payload)
@@ -507,12 +516,19 @@ pub(crate) fn apply_post_send(
 }
 
 pub(crate) fn rollback_tx(s: &mut CsState, scope: Scope, started_tx: Option<&str>) {
+    let CsState {
+        connectors,
+        profiles,
+        ..
+    } = s;
     if let Some(tx_id) = started_tx
-        && let Some(c) = scope.evse.and_then(|e| s.connector_mut_by_evse(e))
+        && let Some(c) = scope
+            .evse
+            .and_then(|e| connectors.iter_mut().find(|c| c.evse_id == e))
         && c.transaction_id.as_deref() == Some(tx_id)
     {
+        profiles.remove_tx(tx_id);
         c.transaction_id = None;
-        c.limit = None;
         c.tx_confirmed = false;
         c.status = "Available".to_string();
     }
@@ -521,15 +537,34 @@ pub(crate) fn rollback_tx(s: &mut CsState, scope: Scope, started_tx: Option<&str
 pub(crate) fn active_meter_scopes(s: &CsState) -> Vec<Scope> {
     s.connectors
         .iter()
-        .filter(|c| c.transaction_id.is_some() && c.tx_confirmed)
+        .filter(|c| has_live_tx(c))
         .map(|c| Scope::evse(c.evse_id, None))
+        .collect()
+}
+
+fn has_live_tx(c: &ConnectorState) -> bool {
+    c.transaction_id.is_some() && c.tx_confirmed
+}
+
+/// The IDs of the live transactions on `connectors`, in that order.
+pub(crate) fn live_transactions(s: &CsState, connectors: &[ConnectorRef]) -> Vec<String> {
+    connectors
+        .iter()
+        .filter_map(|r| {
+            s.connectors
+                .iter()
+                .find(|c| Some(c.evse_id) == r.evse && c.connector_id == r.connector)
+        })
+        .filter(|c| has_live_tx(c))
+        .filter_map(|c| c.transaction_id.clone())
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::module::ocpp::client::v2_0_1::state::ConnectorState;
+    use crate::module::ocpp::client::charging::{Assignment, ChargingProfile, Limit, ProfileStore};
+    use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType as Purpose;
 
     /// A CS with the given EVSE ids seeded via `add_connector` at connector ids 1..=n.
     fn state_with(evses: &[i64]) -> CsState {
@@ -539,43 +574,6 @@ mod tests {
             assert!(s.add_connector(e, i as i64 + 1));
         }
         s
-    }
-
-    #[test]
-    /// OC-R-068 — clearing a per-purpose limit erases only the matching field; the rest persist.
-    fn ut_clear_limit_by_purpose_matches_only_named_field() {
-        let mut c = ConnectorState::new(1, 1);
-        c.limit = Some(1.0);
-        c.default_limit = Some(2.0);
-        c.max_limit = Some(3.0);
-        c.external_limit = Some(4.0);
-        clear_limit_by_purpose(&mut c, Some("TxProfile"));
-        assert_eq!(c.limit, None);
-        assert_eq!(c.default_limit, Some(2.0));
-        assert_eq!(c.max_limit, Some(3.0));
-        assert_eq!(c.external_limit, Some(4.0));
-    }
-
-    #[test]
-    fn ut_clear_limit_by_purpose_unknown_clears_nothing() {
-        let mut c = ConnectorState::new(1, 1);
-        c.limit = Some(1.0);
-        c.default_limit = Some(2.0);
-        clear_limit_by_purpose(&mut c, Some("Nonsense"));
-        assert_eq!(c.limit, Some(1.0));
-        assert_eq!(c.default_limit, Some(2.0));
-    }
-
-    #[test]
-    fn ut_clear_limit_by_purpose_none_clears_all() {
-        let mut c = ConnectorState::new(1, 1);
-        c.limit = Some(1.0);
-        c.default_limit = Some(2.0);
-        c.max_limit = Some(3.0);
-        c.external_limit = Some(4.0);
-        clear_limit_by_purpose(&mut c, None);
-        assert!(c.limit.is_none() && c.default_limit.is_none());
-        assert!(c.max_limit.is_none() && c.external_limit.is_none());
     }
 
     #[test]
@@ -816,19 +814,96 @@ mod tests {
         assert_eq!(b.transaction_info.charging_state, Some(E1::Idle));
     }
 
+    /// A profile with the given ID that is valid from time 0 on. The transaction `transaction`
+    /// owns it when `purpose` is `TxProfile`.
+    fn profile(id: i64, purpose: Purpose, evse: i64, transaction: &str) -> ChargingProfile {
+        ChargingProfile {
+            id,
+            assignment: Assignment::resolve(
+                purpose,
+                evse,
+                None,
+                &[(evse, transaction.to_string())],
+            )
+            .expect("assignable"),
+            stack_level: 0,
+            start_ms: 0,
+            duration_s: None,
+            valid_from_ms: None,
+            valid_to_ms: None,
+            limit: Limit {
+                value: 16.0,
+                unit: Default::default(),
+            },
+        }
+    }
+
+    fn store(profiles: &[ChargingProfile]) -> ProfileStore {
+        let mut store = ProfileStore::default();
+        for p in profiles {
+            store.install(p.clone());
+        }
+        store
+    }
+
     #[test]
-    /// OC-R-072 — ending a transaction clears the tx-scoped limit only; the default limit persists.
+    /// OC-R-072 — ending a transaction removes its `TxProfile` profiles only.
     fn ut_stop_event_clears_tx_and_tx_scoped_limit() {
         let mut s = state_with(&[1]);
         start_event(&mut s, Scope::evse(1, None));
-        s.connectors[0].limit = Some(16.0);
-        s.connectors[0].default_limit = Some(32.0);
+        let tx = s.connectors[0].transaction_id.clone().expect("started");
+        let default = profile(2, Purpose::TxDefaultProfile, 1, "");
+        s.profiles = store(&[profile(1, Purpose::TxProfile, 1, &tx), default.clone()]);
         let ev = stop_event(&mut s, Scope::evse(1, None)).unwrap();
         assert_eq!(ev["eventType"], "Ended");
         assert_eq!(s.connectors[0].status, "Available");
         assert_eq!(s.connectors[0].transaction_id, None);
-        assert_eq!(s.connectors[0].limit, None);
-        assert_eq!(s.connectors[0].default_limit, Some(32.0));
+        assert_eq!(s.profiles, store(&[default]));
+    }
+
+    #[test]
+    /// OC-E-139 — a transaction started over a running one removes the older `TxProfile` profiles.
+    fn ut_new_transaction_drops_the_older_tx_profiles() {
+        let mut s = state_with(&[1]);
+        start_event(&mut s, Scope::evse(1, None));
+        let tx = s.connectors[0].transaction_id.clone().expect("started");
+        let default = profile(2, Purpose::TxDefaultProfile, 1, "");
+        s.profiles = store(&[profile(1, Purpose::TxProfile, 1, &tx), default.clone()]);
+        start_event(&mut s, Scope::evse(1, None));
+        assert_ne!(s.connectors[0].transaction_id, Some(tx));
+        assert_eq!(s.profiles, store(&[default]));
+    }
+
+    #[test]
+    /// OC-E-137 — a removed connector takes its profiles along, those for EVSE 0 stay.
+    fn ut_removed_connector_takes_its_profiles_along() {
+        let station = profile(3, Purpose::ChargingStationMaxProfile, 0, "");
+        let other = profile(4, Purpose::TxDefaultProfile, 2, "");
+        let mut s = state_with(&[1, 2]);
+        s.connectors[0].transaction_id = Some("tx-1".into());
+        let evse = s.connectors[0].evse_id;
+        assert_eq!(evse, 1);
+        s.connectors[1].evse_id = 2;
+        s.profiles = store(&[
+            profile(1, Purpose::TxProfile, 1, "tx-1"),
+            profile(2, Purpose::TxDefaultProfile, 1, ""),
+            station.clone(),
+            other.clone(),
+        ]);
+        s.remove_connector_at(0);
+        assert_eq!(s.profiles, store(&[station, other]));
+    }
+
+    #[test]
+    /// OC-E-137 — while another connector has the EVSE ID, only the removed one's `TxProfile` goes.
+    fn ut_removed_connector_with_a_shared_id_drops_only_its_tx_profiles() {
+        let default = profile(2, Purpose::TxDefaultProfile, 1, "");
+        let mut s = state_with(&[1, 2]);
+        s.connectors[0].transaction_id = Some("tx-1".into());
+        s.connectors[1].evse_id = 1;
+        s.profiles = store(&[profile(1, Purpose::TxProfile, 1, "tx-1"), default.clone()]);
+        s.remove_connector_at(0);
+        assert_eq!(s.profiles, store(&[default]));
     }
 
     #[test]
@@ -840,7 +915,7 @@ mod tests {
     #[test]
     fn ut_apply_post_send_confirms_started_tx() {
         let mut s = state_with(&[1]);
-        let tx = s.connectors[0].start_tx();
+        let tx = s.connectors[0].start_tx(&mut s.profiles);
         apply_post_send(
             &mut s,
             "TransactionEvent",
@@ -852,15 +927,16 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-070 — a failed start rolls the connector back to available with no transaction.
+    /// OC-R-070, OC-E-140 — a failed start rolls the connector back to available with no transaction
+    /// and removes its `TxProfile`.
     fn ut_rollback_tx_reverts_started_connector() {
         let mut s = state_with(&[1]);
-        let tx = s.connectors[0].start_tx();
-        s.connectors[0].limit = Some(16.0);
+        let tx = s.connectors[0].start_tx(&mut s.profiles);
+        s.profiles = store(&[profile(1, Purpose::TxProfile, 1, &tx)]);
         s.connectors[0].status = "Occupied".to_string();
         rollback_tx(&mut s, Scope::evse(1, None), Some(&tx));
         assert_eq!(s.connectors[0].transaction_id, None);
-        assert_eq!(s.connectors[0].limit, None);
+        assert_eq!(s.profiles, ProfileStore::default());
         assert!(!s.connectors[0].tx_confirmed);
         assert_eq!(s.connectors[0].status, "Available");
     }
@@ -869,9 +945,9 @@ mod tests {
     /// OC-R-061 — auto MeterValues target only connectors with a live, confirmed transaction.
     fn ut_active_meter_scopes_only_confirmed_tx() {
         let mut s = state_with(&[1, 2]);
-        s.connectors[0].start_tx();
+        s.connectors[0].start_tx(&mut s.profiles);
         s.connectors[0].tx_confirmed = true;
-        s.connectors[1].start_tx(); // unconfirmed
+        s.connectors[1].start_tx(&mut s.profiles); // unconfirmed
         assert_eq!(active_meter_scopes(&s), vec![Scope::evse(1, None)]);
     }
 
@@ -955,8 +1031,9 @@ mod tests {
     fn ut_script_ended_ends_the_transaction() {
         fn check<V: Version>() {
             let (mut s, tx) = started(&[1]);
-            s.connectors[0].limit = Some(16.0);
-            s.connectors[0].default_limit = Some(32.0);
+            let default = profile(2, Purpose::TxDefaultProfile, 1, "");
+            let running = tx.as_str().expect("a started transaction");
+            s.profiles = store(&[profile(1, Purpose::TxProfile, 1, running), default.clone()]);
             s.connectors[0].charging_state = ChargingState::Charging;
             let ev = script_transaction_event::<V>(
                 &mut s,
@@ -972,10 +1049,9 @@ mod tests {
             assert_eq!(ev["transactionInfo"]["chargingState"], "Idle");
             let c = &s.connectors[0];
             assert_eq!(c.transaction_id, None);
-            assert_eq!(c.limit, None);
-            assert_eq!(c.default_limit, Some(32.0));
             assert_eq!(c.status, "Available");
             assert_eq!(c.charging_state, ChargingState::Idle);
+            assert_eq!(s.profiles, store(&[default]));
         }
         check::<ferrowl_ocpp::V2_0_1>();
         check::<ferrowl_ocpp::V2_1>();

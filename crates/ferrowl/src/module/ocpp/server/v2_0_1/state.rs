@@ -527,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-067 — an accepted charging profile is mirrored into the targeted EVSE under the field matching its purpose.
+    /// OC-R-265 — an accepted charging profile is mirrored into the targeted EVSE under the field matching its purpose.
     fn ut_apply_outbound_mirrors_accepted_profile_by_purpose() {
         let mut s = ConnectorState::default();
         let profile = |purpose: &str, limit: f64| {
@@ -572,7 +572,31 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-072 — ending a transaction clears only the transaction-scoped limit; the default and maximum limits persist.
+    /// OC-R-265 — a purpose without its own limit field shows in `ChargeLimit`.
+    fn ut_purpose_without_a_field_shows_in_charge_limit() {
+        for (purpose, limit) in [("PriorityCharging", 11.0), ("LocalGeneration", 12.0)] {
+            let mut s = ConnectorState::default();
+            let request = serde_json::json!({
+                "evseId": 1,
+                "chargingProfile": {
+                    "chargingProfilePurpose": purpose,
+                    "chargingSchedule": [{
+                        "chargingRateUnit": "A",
+                        "chargingSchedulePeriod": [{ "startPeriod": 0, "limit": limit }],
+                    }],
+                },
+            });
+            s.apply_outbound(
+                "SetChargingProfile",
+                &request,
+                &serde_json::json!({ "status": "Accepted" }),
+            );
+            assert_eq!(s.limit, Some(limit), "{purpose}");
+        }
+    }
+
+    #[test]
+    /// OC-R-266 — ending a transaction clears only the transaction-scoped limit; the default and maximum limits persist.
     fn ut_limit_fields_are_readonly_and_stop_clears_only_tx() {
         let mut s = ConnectorState::default();
         // The mirror fields reject writes via the Lua/edit path.

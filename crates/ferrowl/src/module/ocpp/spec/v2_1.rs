@@ -647,4 +647,16 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    /// OC-R-269 — the `SetChargingProfile` dialog sends its profile ID, 1 by default.
+    fn ut_set_charging_profile_dialog_sends_the_profile_id() {
+        let spec = action_spec("SetChargingProfile").expect("has a dialog");
+        let mut dialog =
+            ActionDialog::new("SetChargingProfile".into(), &spec, |_| None, || "t".into());
+        assert_eq!(dialog.payload_for_test()["chargingProfile"]["id"], 1);
+
+        let payload = (spec.assemble)(&[("chargingProfileId", serde_json::json!(7))]);
+        assert_eq!(payload["chargingProfile"]["id"], 7);
+    }
 }

@@ -72,7 +72,7 @@ fn assemble_set_charging_profile(pairs: &[(&'static str, Value)]) -> Value {
     json!({
         "connectorId": prop(pairs, "connectorId").cloned().unwrap_or(json!(0)),
         "csChargingProfiles": {
-            "chargingProfileId": 1,
+            "chargingProfileId": prop(pairs, "chargingProfileId").cloned().unwrap_or(json!(1)),
             "stackLevel": prop(pairs, "stackLevel").cloned().unwrap_or(json!(0)),
             "chargingProfilePurpose": prop(pairs, "purpose").cloned().unwrap_or(json!("TxProfile")),
             "chargingProfileKind": "Absolute",
@@ -321,6 +321,12 @@ pub fn action_spec(name: &str) -> Option<ActionSpec> {
                     optional: false,
                 },
                 PropSpec {
+                    name: "chargingProfileId",
+                    kind: Number,
+                    source: Constant("1"),
+                    optional: false,
+                },
+                PropSpec {
                     name: "limit",
                     kind: Number,
                     source: Constant("16"),
@@ -436,6 +442,7 @@ pub fn action_spec(name: &str) -> Option<ActionSpec> {
 #[cfg(test)]
 mod tests {
     use super::{action_spec, json_actions, json_template};
+    use crate::module::ocpp::action_dialog::ActionDialog;
     use ferrowl_ocpp::{V1_6, Version};
 
     /// Every JSON-only action ships a handcrafted template that decodes and validates.
@@ -494,5 +501,20 @@ mod tests {
                 "{name} must be exactly one of spec/json"
             );
         }
+    }
+
+    #[test]
+    /// OC-R-269 — the `SetChargingProfile` dialog sends its profile ID, 1 by default.
+    fn ut_set_charging_profile_dialog_sends_the_profile_id() {
+        let spec = action_spec("SetChargingProfile").expect("has a dialog");
+        let mut dialog =
+            ActionDialog::new("SetChargingProfile".into(), &spec, |_| None, || "t".into());
+        assert_eq!(
+            dialog.payload_for_test()["csChargingProfiles"]["chargingProfileId"],
+            1
+        );
+
+        let payload = (spec.assemble)(&[("chargingProfileId", serde_json::json!(7))]);
+        assert_eq!(payload["csChargingProfiles"]["chargingProfileId"], 7);
     }
 }

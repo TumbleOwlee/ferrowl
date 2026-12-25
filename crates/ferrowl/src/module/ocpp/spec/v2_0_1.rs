@@ -165,7 +165,7 @@ fn assemble_set_charging_profile(pairs: &[(&'static str, Value)]) -> Value {
     json!({
         "evseId": prop(pairs, "evseId").cloned().unwrap_or(json!(0)),
         "chargingProfile": {
-            "id": 1,
+            "id": prop(pairs, "chargingProfileId").cloned().unwrap_or(json!(1)),
             "stackLevel": prop(pairs, "stackLevel").cloned().unwrap_or(json!(0)),
             "chargingProfilePurpose": prop(pairs, "purpose").cloned().unwrap_or(json!("TxProfile")),
             "chargingProfileKind": "Absolute",
@@ -911,6 +911,12 @@ pub fn action_spec(name: &str) -> Option<ActionSpec> {
                     optional: false,
                 },
                 PropSpec {
+                    name: "chargingProfileId",
+                    kind: Number,
+                    source: Constant("1"),
+                    optional: false,
+                },
+                PropSpec {
                     name: "limit",
                     kind: Number,
                     source: Constant("16"),
@@ -1609,5 +1615,17 @@ mod tests {
                 "{name} default payload did not decode: {payload}"
             );
         }
+    }
+
+    #[test]
+    /// OC-R-269 — the `SetChargingProfile` dialog sends its profile ID, 1 by default.
+    fn ut_set_charging_profile_dialog_sends_the_profile_id() {
+        let spec = action_spec("SetChargingProfile").expect("has a dialog");
+        let mut dialog =
+            ActionDialog::new("SetChargingProfile".into(), &spec, |_| None, || "t".into());
+        assert_eq!(dialog.payload_for_test()["chargingProfile"]["id"], 1);
+
+        let payload = (spec.assemble)(&[("chargingProfileId", serde_json::json!(7))]);
+        assert_eq!(payload["chargingProfile"]["id"], 7);
     }
 }

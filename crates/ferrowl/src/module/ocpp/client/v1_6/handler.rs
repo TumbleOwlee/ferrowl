@@ -2,9 +2,11 @@
 //! the config store, ChangeConfiguration writes it, Reset mutates state. Connector-scoped Calls are
 //! simulated against the targeted connector (or charge-point-wide for connectorId 0): ReserveNow /
 //! CancelReservation (matched by reservationId), ChangeAvailability (status), Remote Start/Stop
-//! (transaction), SetChargingProfile / ClearChargingProfile (limit), UnlockConnector. Every other
-//! inbound Call is default-accepted (see `UNHANDLED.md`). Each inbound Call and our reply are recorded.
+//! (transaction), SetChargingProfile / ClearChargingProfile (the stored charging profiles),
+//! UnlockConnector. Every other inbound Call is default-accepted (OC-R-064). Each inbound Call and
+//! our reply are recorded.
 //! A Remote Stop or Reset also reports each transaction it ends to the CSMS.
+//! A `TriggerMessage` sends the requested messages after its answer.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -15,19 +17,31 @@ use parking_lot::RwLock;
 
 use ferrowl_ocpp::cs::{CsActionHandler, FollowUp};
 use ferrowl_ocpp::v1_6::messages::change_configuration::ChangeConfigurationResponse;
+use ferrowl_ocpp::v1_6::messages::clear_charging_profile::ClearChargingProfileResponse;
 use ferrowl_ocpp::v1_6::messages::get_configuration::GetConfigurationResponse;
 use ferrowl_ocpp::v1_6::messages::reset::ResetResponse;
-use ferrowl_ocpp::v1_6::messages::set_charging_profile::SetChargingProfileResponse;
-use ferrowl_ocpp::v1_6::messages::stop_transaction::StopTransactionRequest;
-use ferrowl_ocpp::v1_6::types::{
-    AvailabilityType, ChargingProfileStatus, ConfigurationStatus, KeyValue, Reason,
-    ResetRequestStatus, ResetResponseStatus,
+use ferrowl_ocpp::v1_6::messages::set_charging_profile::{
+    SetChargingProfileRequest, SetChargingProfileResponse,
 };
+use ferrowl_ocpp::v1_6::messages::stop_transaction::StopTransactionRequest;
+use ferrowl_ocpp::v1_6::messages::trigger_message::TriggerMessageResponse;
+use ferrowl_ocpp::v1_6::types::{
+    AvailabilityType, ChargingProfilePurposeType, ChargingProfileStatus, ChargingRateUnitType,
+    ClearChargingProfileStatus, ConfigurationStatus, KeyValue, MessageTrigger, Reason,
+    ResetRequestStatus, ResetResponseStatus, TriggerMessageStatus,
+};
+use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType;
+use ferrowl_ocpp::v2_1::enumerations::charging_rate_unit::ChargingRateUnitEnumType;
 use ferrowl_ocpp::{Action16, CallError, CallErrorCode, Response16, V1_6, Version};
 
 use crate::module::ocpp::client::backend::{
-    Dir, Messages, OcppMessage, OcppSender, StopReport, push_capped, rfc3339_now, send_stop_reports,
+    AfterAnswer, Dir, Messages, OcppMessage, OcppSender, StopReport, push_capped, rfc3339_now,
+    send_after_answer,
 };
+use crate::module::ocpp::client::charging::{
+    Assignment, ChargingProfile, ClearCriteria, Limit, ProfileStore,
+};
+use crate::module::ocpp::client::trigger::TriggeredMessage;
 use crate::module::ocpp::client::v1_6::state::{ConnectorState, CsState};
 use crate::module::ocpp::lock::HasState;
 use crate::module::ocpp::scope::Scope;
@@ -42,28 +56,16 @@ fn inbound_scope(request: &serde_json::Value) -> Scope {
     }
 }
 
-/// Clear the per-purpose charge limit a ClearChargingProfile targets: the field matching `purpose`,
-/// or every per-purpose limit when no purpose criterion is given. An unknown purpose clears nothing.
-fn clear_limit_by_purpose(c: &mut ConnectorState, purpose: Option<&str>) {
-    match purpose {
-        Some("TxProfile") => c.limit = None,
-        Some("TxDefaultProfile") => c.default_limit = None,
-        Some("ChargePointMaxProfile") => c.max_limit = None,
-        Some(_) => {}
-        None => {
-            c.limit = None;
-            c.default_limit = None;
-            c.max_limit = None;
-        }
-    }
-}
-
 /// Ends the connector's transaction, if any, and builds its stop report from the meter reading
 /// before that.
-fn stop_report(c: &mut ConnectorState, reason: Reason) -> Option<StopReport<V1_6>> {
+fn stop_report(
+    c: &mut ConnectorState,
+    profiles: &mut ProfileStore,
+    reason: Reason,
+) -> Option<StopReport<V1_6>> {
     c.transaction_id?;
     let meter_stop = i32::try_from(c.meter_wh()).unwrap_or(i32::MAX);
-    let tx = c.end_tx()?;
+    let tx = c.end_tx(profiles)?;
     Some(StopReport {
         scope: Scope::connector(c.connector_id),
         connector_id: c.connector_id,
@@ -76,6 +78,97 @@ fn stop_report(c: &mut ConnectorState, reason: Reason) -> Option<StopReport<V1_6
             transaction_data: None,
         })),
     })
+}
+
+fn purpose(p: &ChargingProfilePurposeType) -> ChargingProfilePurposeEnumType {
+    match p {
+        ChargingProfilePurposeType::ChargePointMaxProfile => {
+            ChargingProfilePurposeEnumType::ChargingStationMaxProfile
+        }
+        ChargingProfilePurposeType::TxDefaultProfile => {
+            ChargingProfilePurposeEnumType::TxDefaultProfile
+        }
+        ChargingProfilePurposeType::TxProfile => ChargingProfilePurposeEnumType::TxProfile,
+    }
+}
+
+/// `None` when the profile carries no limit.
+fn stored_profile(
+    req: &SetChargingProfileRequest,
+    assignment: Assignment,
+    received_ms: i64,
+) -> Option<ChargingProfile> {
+    let profile = &req.cs_charging_profiles;
+    let schedule = &profile.charging_schedule;
+    let period = schedule.charging_schedule_period.first()?;
+    Some(ChargingProfile {
+        id: profile.charging_profile_id.into(),
+        assignment,
+        stack_level: profile.stack_level.into(),
+        start_ms: schedule
+            .start_schedule
+            .map_or(received_ms, |t| t.as_millisecond()),
+        duration_s: schedule.duration.map(i64::from),
+        valid_from_ms: profile.valid_from.map(|t| t.as_millisecond()),
+        valid_to_ms: profile.valid_to.map(|t| t.as_millisecond()),
+        limit: Limit {
+            value: period.limit.to_string().parse().unwrap_or(0.0),
+            unit: match schedule.charging_rate_unit {
+                ChargingRateUnitType::A => ChargingRateUnitEnumType::A,
+                ChargingRateUnitType::W => ChargingRateUnitEnumType::W,
+            },
+        },
+    })
+}
+
+/// Stores the profile of a SetChargingProfile, unless it is rejected or carries no limit.
+fn install_profile(
+    state: &mut CsState,
+    req: &SetChargingProfileRequest,
+) -> (ChargingProfileStatus, String) {
+    let profile = &req.cs_charging_profiles;
+    // Without a numeric ChargeProfileMaxStackLevel key there is no ceiling.
+    let max_stack = state
+        .config
+        .iter()
+        .find(|c| c.key == "ChargeProfileMaxStackLevel")
+        .and_then(|c| c.value.parse::<i64>().ok());
+    let stack = i64::from(profile.stack_level);
+    if let Some(max) = max_stack
+        && stack > max
+    {
+        return (
+            ChargingProfileStatus::Rejected,
+            format!("rejected: stackLevel {stack} > max {max}"),
+        );
+    }
+    let transaction = profile.transaction_id.map(|id| id.to_string());
+    let Some(assignment) = Assignment::resolve(
+        purpose(&profile.charging_profile_purpose),
+        req.connector_id.into(),
+        transaction.as_deref(),
+        &state.running_transactions(),
+    ) else {
+        return (
+            ChargingProfileStatus::Rejected,
+            "rejected: TxProfile fits no running transaction".to_string(),
+        );
+    };
+    let received_ms = crate::time::now_unix_ms() as i64;
+    let Some(stored) = stored_profile(req, assignment, received_ms) else {
+        return (
+            ChargingProfileStatus::Accepted,
+            "no limit in profile".to_string(),
+        );
+    };
+    let context = format!(
+        "{:?} limit {} {}",
+        profile.charging_profile_purpose,
+        stored.limit.value,
+        stored.limit.unit_str()
+    );
+    state.profiles.install(stored);
+    (ChargingProfileStatus::Accepted, context)
 }
 
 /// A top-level `connectorId` that this charging station does not have, if any. Connector `0` is the
@@ -128,7 +221,7 @@ impl CsStateHandler {
     fn respond(
         &self,
         action: &Action16,
-        stops: &mut Vec<StopReport<V1_6>>,
+        after: &mut Vec<AfterAnswer<V1_6>>,
     ) -> (Result<Response16, CallError>, String) {
         match action {
             Action16::GetConfiguration(req) => self.with_state(|state| {
@@ -184,8 +277,15 @@ impl CsStateHandler {
                     ResetRequestStatus::Soft => Reason::SoftReset,
                 };
                 self.with_state_mut(|state| {
-                    for c in &mut state.connectors {
-                        stops.extend(stop_report(c, reason.clone()));
+                    let CsState {
+                        connectors,
+                        profiles,
+                        ..
+                    } = state;
+                    for c in connectors {
+                        after.extend(
+                            stop_report(c, profiles, reason.clone()).map(AfterAnswer::Stop),
+                        );
                         c.status = "Available".to_string();
                         c.session_energy = 0.0;
                     }
@@ -197,76 +297,15 @@ impl CsStateHandler {
                     )
                 })
             }
-            Action16::SetChargingProfile(req) => {
-                let json = encode_action_or_log::<V1_6>(action);
-                let profile = &json["csChargingProfiles"];
-                let stack = profile["stackLevel"].as_i64().unwrap_or(0);
-                let purpose = profile["chargingProfilePurpose"]
-                    .as_str()
-                    .unwrap_or("TxProfile")
-                    .to_string();
-                let schedule = &profile["chargingSchedule"];
-                let period = &schedule["chargingSchedulePeriod"][0];
-                self.with_state_mut(|state| {
-                    // Reject profiles whose stack level exceeds ChargeProfileMaxStackLevel (when
-                    // that key is configured with a numeric value); otherwise accept (no ceiling).
-                    let max_stack = state
-                        .config
-                        .iter()
-                        .find(|c| c.key == "ChargeProfileMaxStackLevel")
-                        .and_then(|c| c.value.parse::<i64>().ok());
-                    if let Some(max) = max_stack
-                        && stack > max
-                    {
-                        let resp =
-                            Response16::SetChargingProfile(Box::new(SetChargingProfileResponse {
-                                status: ChargingProfileStatus::Rejected,
-                            }));
-                        (
-                            Ok(resp),
-                            format!("rejected: stackLevel {stack} > max {max}"),
-                        )
-                    } else {
-                        // Apply the limit to the targeted connector (fall back to the first),
-                        // routed by charging-profile purpose into the matching per-purpose field.
-                        let context = if let Some(limit) = period["limit"].as_f64() {
-                            let unit = schedule["chargingRateUnit"]
-                                .as_str()
-                                .unwrap_or("A")
-                                .to_string();
-                            let target = req.connector_id as i64;
-                            let idx = state
-                                .connectors
-                                .iter()
-                                .position(|c| c.connector_id == target)
-                                .or((!state.connectors.is_empty()).then_some(0));
-                            if let Some(i) = idx {
-                                let c = &mut state.connectors[i];
-                                match purpose.as_str() {
-                                    "TxDefaultProfile" => {
-                                        c.default_limit = Some(limit);
-                                        c.default_limit_unit.clone_from(&unit);
-                                    }
-                                    "ChargePointMaxProfile" => {
-                                        c.max_limit = Some(limit);
-                                        c.max_limit_unit.clone_from(&unit);
-                                    }
-                                    _ => {
-                                        c.limit = Some(limit);
-                                        c.limit_unit.clone_from(&unit);
-                                    }
-                                }
-                            }
-                            format!("{purpose} limit {limit} {unit}")
-                        } else {
-                            "no limit in profile".to_string()
-                        };
-                        let resp = V1_6::default_response("SetChargingProfile")
-                            .expect("SetChargingProfile is a known action");
-                        (Ok(resp), context)
-                    }
-                })
-            }
+            Action16::SetChargingProfile(req) => self.with_state_mut(|state| {
+                let (status, context) = install_profile(state, req);
+                (
+                    Ok(Response16::SetChargingProfile(Box::new(
+                        SetChargingProfileResponse { status },
+                    ))),
+                    context,
+                )
+            }),
             Action16::ReserveNow(req) => {
                 let id = req.reservation_id as i64;
                 self.with_state_mut(|state| {
@@ -380,13 +419,17 @@ impl CsStateHandler {
             Action16::RemoteStopTransaction(req) => {
                 let tx = req.transaction_id as i64;
                 self.with_state_mut(|state| {
-                    let context = match state
-                        .connectors
-                        .iter_mut()
-                        .find(|c| c.transaction_id == Some(tx))
+                    let CsState {
+                        connectors,
+                        profiles,
+                        ..
+                    } = state;
+                    let context = match connectors.iter_mut().find(|c| c.transaction_id == Some(tx))
                     {
                         Some(c) => {
-                            stops.extend(stop_report(c, Reason::Remote));
+                            after.extend(
+                                stop_report(c, profiles, Reason::Remote).map(AfterAnswer::Stop),
+                            );
                             format!("stopped tx {tx} on connector {}", c.connector_id)
                         }
                         None => format!("no active tx {tx}"),
@@ -397,26 +440,25 @@ impl CsStateHandler {
                 })
             }
             Action16::ClearChargingProfile(req) => {
-                let json = encode_action_or_log::<V1_6>(action);
-                let purpose = json["chargingProfilePurpose"].as_str().map(str::to_owned);
+                let criteria = ClearCriteria {
+                    profile_id: req.id.map(i64::from),
+                    target_id: req.connector_id.map(i64::from),
+                    purpose: req.charging_profile_purpose.as_ref().map(purpose),
+                    stack_level: req.stack_level.map(i64::from),
+                };
                 self.with_state_mut(|state| {
-                    // Optional connectorId; absent clears every connector. The purpose criterion
-                    // (when given) selects which per-purpose limit is erased; absent clears all.
-                    match req.connector_id {
-                        Some(id) => {
-                            if let Some(c) = state.connector_mut(id as i64) {
-                                clear_limit_by_purpose(c, purpose.as_deref());
-                            }
-                        }
-                        None => {
-                            for c in &mut state.connectors {
-                                clear_limit_by_purpose(c, purpose.as_deref());
-                            }
-                        }
-                    }
-                    let resp = V1_6::default_response("ClearChargingProfile")
-                        .expect("ClearChargingProfile is a known action");
-                    (Ok(resp), "charging profile cleared".to_string())
+                    let removed = state.profiles.clear(&criteria);
+                    let status = if removed > 0 {
+                        ClearChargingProfileStatus::Accepted
+                    } else {
+                        ClearChargingProfileStatus::Unknown
+                    };
+                    (
+                        Ok(Response16::ClearChargingProfile(Box::new(
+                            ClearChargingProfileResponse { status },
+                        ))),
+                        format!("{removed} charging profiles removed"),
+                    )
                 })
             }
             Action16::UnlockConnector(req) => self.with_state_mut(|state| {
@@ -427,6 +469,49 @@ impl CsStateHandler {
                     .expect("UnlockConnector is a known action");
                 (Ok(resp), format!("connector {} unlocked", req.connector_id))
             }),
+            Action16::TriggerMessage(req) => {
+                let targets = || {
+                    let connector = req.connector_id.map(i64::from);
+                    self.with_state(|s| TriggeredMessage::targets::<V1_6>(s, None, connector))
+                };
+                let messages: Option<Vec<_>> = match req.requested_message {
+                    MessageTrigger::BootNotification => {
+                        Some(vec![TriggeredMessage::BootNotification])
+                    }
+                    MessageTrigger::Heartbeat => Some(vec![TriggeredMessage::Heartbeat]),
+                    MessageTrigger::MeterValues => Some(
+                        targets()
+                            .into_iter()
+                            .map(TriggeredMessage::MeterValues)
+                            .collect(),
+                    ),
+                    MessageTrigger::StatusNotification => Some(
+                        targets()
+                            .into_iter()
+                            .map(TriggeredMessage::StatusNotification)
+                            .collect(),
+                    ),
+                    MessageTrigger::DiagnosticsStatusNotification
+                    | MessageTrigger::FirmwareStatusNotification => None,
+                };
+                let (status, context) = match &messages {
+                    None => (
+                        TriggerMessageStatus::NotImplemented,
+                        "trigger not implemented",
+                    ),
+                    Some(m) if m.is_empty() => {
+                        (TriggerMessageStatus::Rejected, "nothing to trigger")
+                    }
+                    Some(_) => (TriggerMessageStatus::Accepted, "trigger accepted"),
+                };
+                after.extend(messages.into_iter().flatten().map(AfterAnswer::Trigger));
+                (
+                    Ok(Response16::TriggerMessage(Box::new(
+                        TriggerMessageResponse { status },
+                    ))),
+                    context.to_string(),
+                )
+            }
             other => {
                 let name = V1_6::action_name(other);
                 match V1_6::default_response(name) {
@@ -463,7 +548,7 @@ impl CsActionHandler<V1_6> for CsStateHandler {
         // read guard before `respond()` runs (which takes its own write lock) — holding both
         // deadlocks.
         let unknown = self.with_state(|s| unknown_connector(&request, s));
-        let mut stops = Vec::new();
+        let mut after = Vec::new();
         let (result, context) = match unknown {
             Some(id) => (
                 Err(CallError::new(
@@ -472,7 +557,7 @@ impl CsActionHandler<V1_6> for CsStateHandler {
                 )),
                 format!("unknown connector {id}"),
             ),
-            None => self.respond(&action, &mut stops),
+            None => self.respond(&action, &mut after),
         };
         let reply_payload = match &result {
             Ok(resp) => encode_response_or_log::<V1_6>(resp),
@@ -481,11 +566,11 @@ impl CsActionHandler<V1_6> for CsStateHandler {
         let ok = result.is_ok();
         let scope = inbound_scope(&request);
         let messages = self.messages.clone();
-        let follow_up = (!stops.is_empty()).then(|| {
-            Box::pin(send_stop_reports(
+        let follow_up = (!after.is_empty()).then(|| {
+            Box::pin(send_after_answer(
                 self.sender.clone(),
                 self.state.clone(),
-                stops,
+                after,
             )) as FollowUp
         });
         async move {
@@ -542,7 +627,13 @@ fn key_value(c: &super::state::ConfigKey) -> KeyValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::module::ocpp::client::backend::rfc3339;
     use crate::module::ocpp::client::backend::testing::{Calls, Fault, start_csms};
+    use crate::module::ocpp::client::charging::{
+        Assignment, ChargingProfile, ConnectorLimits, Limit,
+    };
+    use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType;
+    use ferrowl_ocpp::v2_1::enumerations::charging_rate_unit::ChargingRateUnitEnumType;
     use ferrowl_test_support::wait_until;
     use serde_json::json;
 
@@ -1011,56 +1102,49 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-068 — clearing charging profiles with no purpose erases every per-purpose limit on the connector.
+    /// OC-R-068, OC-E-071 — clearing charging profiles without a criterion removes them all.
     fn ut_clear_profile_and_unlock_connector() {
         let mut s = two_connectors();
-        s.connector_mut(1).unwrap().limit = Some(16.0);
         s.connector_mut(1).unwrap().status = "Unavailable".to_string();
         let h = handler_with(s);
+        install(&h, set_profile(1, 1, "TxDefaultProfile", 0, 16.0));
+        assert_eq!(limits(&h, 1).default, amps(16.0));
         drive(&h, "ClearChargingProfile", json!({}));
-        assert!(h.state.read().connector(1).unwrap().limit.is_none());
+        assert_eq!(h.state.read().profiles, ProfileStore::default());
         drive(&h, "UnlockConnector", json!({ "connectorId": 1 }));
         assert_eq!(h.state.read().connector(1).unwrap().status, "Available");
     }
 
     #[test]
-    /// OC-R-068 — clearing charging profiles by purpose erases only the per-purpose limit matching that criterion.
+    /// OC-R-068 — clearing charging profiles by purpose removes only the profiles of that purpose.
     fn ut_clear_profile_erases_only_named_purpose() {
-        let mut s = two_connectors();
-        {
-            let c = s.connector_mut(1).unwrap();
-            c.limit = Some(16.0);
-            c.default_limit = Some(10.0);
-            c.max_limit = Some(32.0);
-        }
-        let h = handler_with(s);
-        // Clearing TxDefaultProfile erases only default_limit; the others stay.
+        let h = handler_with(live_two_connectors());
+        install(&h, set_profile(1, 1, "TxProfile", 0, 16.0));
+        install(&h, set_profile(2, 1, "TxDefaultProfile", 0, 10.0));
+        install(&h, set_profile(3, 1, "ChargePointMaxProfile", 0, 32.0));
         drive(
             &h,
             "ClearChargingProfile",
             json!({ "chargingProfilePurpose": "TxDefaultProfile" }),
         );
-        {
-            let st = h.state.read();
-            let c = st.connector(1).unwrap();
-            assert_eq!(c.limit, Some(16.0));
-            assert_eq!(c.default_limit, None);
-            assert_eq!(c.max_limit, Some(32.0));
-        }
-        // No purpose criterion clears every per-purpose limit.
-        drive(&h, "ClearChargingProfile", json!({}));
-        let st = h.state.read();
-        let c = st.connector(1).unwrap();
-        assert_eq!(c.limit, None);
-        assert_eq!(c.max_limit, None);
+        let got = limits(&h, 1);
+        assert_eq!(got.tx, amps(16.0));
+        assert_eq!(got.default, None);
+        assert_eq!(got.max, amps(32.0));
     }
 
-    /// Build a SetChargingProfile wire payload for connector 1 with the given purpose/stack/limit.
-    fn set_profile(purpose: &str, stack: i64, limit: f64) -> serde_json::Value {
+    /// A SetChargingProfile wire payload with a limit in A.
+    fn set_profile(
+        id: i64,
+        connector: i64,
+        purpose: &str,
+        stack: i64,
+        limit: f64,
+    ) -> serde_json::Value {
         json!({
-            "connectorId": 1,
+            "connectorId": connector,
             "csChargingProfiles": {
-                "chargingProfileId": 1,
+                "chargingProfileId": id,
                 "stackLevel": stack,
                 "chargingProfilePurpose": purpose,
                 "chargingProfileKind": "Absolute",
@@ -1072,67 +1156,370 @@ mod tests {
         })
     }
 
+    /// `payload` with a fixed `startSchedule`, so that two installations store the same profile.
+    fn dated(mut payload: serde_json::Value) -> serde_json::Value {
+        payload["csChargingProfiles"]["chargingSchedule"]["startSchedule"] =
+            json!("2020-01-01T00:00:00Z");
+        payload
+    }
+
+    /// The store that accepting exactly these payloads gives, with transaction 42 on connector 1.
+    fn store_of(payloads: &[serde_json::Value]) -> ProfileStore {
+        let h = handler_with(live_two_connectors());
+        for payload in payloads {
+            install(&h, payload.clone());
+        }
+        let store = h.state.read().profiles.clone();
+        store
+    }
+
+    fn live_two_connectors() -> CsState {
+        let mut s = two_connectors();
+        s.connector_mut(1).unwrap().transaction_id = Some(42);
+        s
+    }
+
+    fn answer(h: &CsStateHandler, name: &str, payload: serde_json::Value) -> serde_json::Value {
+        let action = V1_6::decode_call(name, payload).expect("action decodes");
+        let response = h
+            .respond(&action, &mut Vec::new())
+            .0
+            .expect("response built");
+        V1_6::encode_response(&response).expect("response encodes")
+    }
+
+    fn install(h: &CsStateHandler, payload: serde_json::Value) {
+        assert_eq!(
+            answer(h, "SetChargingProfile", payload)["status"],
+            "Accepted"
+        );
+    }
+
+    fn clear(h: &CsStateHandler, payload: serde_json::Value) -> serde_json::Value {
+        answer(h, "ClearChargingProfile", payload)["status"].clone()
+    }
+
+    fn now_ms() -> i64 {
+        crate::time::now_unix_ms() as i64
+    }
+
+    fn limits_at(h: &CsStateHandler, connector: i64, at_ms: i64) -> ConnectorLimits {
+        let st = h.state.read();
+        st.limits(st.connector(connector).expect("connector exists"), at_ms)
+    }
+
+    fn limits(h: &CsStateHandler, connector: i64) -> ConnectorLimits {
+        limits_at(h, connector, now_ms())
+    }
+
+    fn amps(value: f64) -> Option<Limit> {
+        Some(Limit {
+            value,
+            unit: ChargingRateUnitEnumType::A,
+        })
+    }
+
     #[test]
     /// OC-R-067 — a charging-profile installation whose stack level exceeds the configured maximum is rejected.
     fn ut_set_charging_profile_rejects_above_max_stack() {
         // Default config seeds ChargeProfileMaxStackLevel = 10.
         let h = handler_with(two_connectors());
-        let action = V1_6::decode_call("SetChargingProfile", set_profile("TxProfile", 11, 16.0))
-            .expect("action decodes");
-        match h
-            .respond(&action, &mut Vec::new())
-            .0
-            .expect("response built")
-        {
-            Response16::SetChargingProfile(r) => {
-                assert_eq!(r.status, ChargingProfileStatus::Rejected)
-            }
-            other => panic!("unexpected response {other:?}"),
-        }
-        // Nothing applied to the connector.
-        assert_eq!(h.state.read().connector(1).unwrap().limit, None);
+        let payload = set_profile(1, 1, "TxDefaultProfile", 11, 16.0);
+        assert_eq!(
+            answer(&h, "SetChargingProfile", payload)["status"],
+            "Rejected"
+        );
+        assert_eq!(h.state.read().profiles, ProfileStore::default());
     }
 
     #[test]
-    /// OC-R-067 — an accepted charging profile applies its limit to the targeted connector under the field matching its purpose.
+    /// OC-R-254 — each limit of a connector comes from the profile of its purpose.
     fn ut_set_charging_profile_routes_by_purpose() {
-        let h = handler_with(two_connectors());
-        drive(&h, "SetChargingProfile", set_profile("TxProfile", 0, 16.0));
-        drive(
-            &h,
-            "SetChargingProfile",
-            set_profile("TxDefaultProfile", 0, 10.0),
-        );
-        drive(
-            &h,
-            "SetChargingProfile",
-            set_profile("ChargePointMaxProfile", 0, 32.0),
-        );
-        let st = h.state.read();
-        let c = st.connector(1).unwrap();
-        assert_eq!(c.limit, Some(16.0));
-        assert_eq!(c.default_limit, Some(10.0));
-        assert_eq!(c.max_limit, Some(32.0));
+        let h = handler_with(live_two_connectors());
+        install(&h, set_profile(1, 1, "TxProfile", 0, 16.0));
+        install(&h, set_profile(2, 1, "TxDefaultProfile", 0, 10.0));
+        install(&h, set_profile(3, 1, "ChargePointMaxProfile", 0, 32.0));
+        let got = limits(&h, 1);
+        assert_eq!(got.tx, amps(16.0));
+        assert_eq!(got.default, amps(10.0));
+        assert_eq!(got.max, amps(32.0));
     }
 
     #[test]
-    /// OC-R-072 — ending a transaction clears only the transaction-scoped limit; the default and maximum limits persist.
-    fn ut_stop_clears_only_tx_limit() {
-        let mut s = two_connectors();
-        {
-            let c = s.connector_mut(1).unwrap();
-            c.transaction_id = Some(42);
-            c.limit = Some(16.0);
-            c.default_limit = Some(10.0);
-            c.max_limit = Some(32.0);
+    /// OC-R-250 — every field of an accepted profile is stored, the time of receipt as the start
+    /// when `startSchedule` is absent.
+    fn ut_set_charging_profile_stores_every_field() {
+        let mut payload = set_profile(7, 2, "TxDefaultProfile", 2, 16.5);
+        let profile = &mut payload["csChargingProfiles"];
+        profile["validFrom"] = json!("2030-01-01T00:00:00Z");
+        profile["validTo"] = json!("2031-01-01T00:00:00Z");
+        profile["chargingSchedule"]["duration"] = json!(60);
+        profile["chargingSchedule"]["chargingRateUnit"] = json!("W");
+        let expected = |start_ms| {
+            let mut store = ProfileStore::default();
+            store.install(ChargingProfile {
+                id: 7,
+                assignment: Assignment::General {
+                    purpose: ChargingProfilePurposeEnumType::TxDefaultProfile,
+                    id: 2,
+                },
+                stack_level: 2,
+                start_ms,
+                duration_s: Some(60),
+                valid_from_ms: Some(1_893_456_000_000),
+                valid_to_ms: Some(1_924_992_000_000),
+                limit: Limit {
+                    value: 16.5,
+                    unit: ChargingRateUnitEnumType::W,
+                },
+            });
+            store
+        };
+
+        let h = handler_with(two_connectors());
+        let before = now_ms();
+        install(&h, payload.clone());
+        let after = now_ms();
+        let stored = h.state.read().profiles.clone();
+        assert!(
+            (before..=after).any(|ms| expected(ms) == stored),
+            "{stored:?}"
+        );
+
+        payload["csChargingProfiles"]["chargingSchedule"]["startSchedule"] =
+            json!("2030-06-01T00:00:00Z");
+        install(&h, payload);
+        assert_eq!(h.state.read().profiles, expected(1_906_502_400_000));
+    }
+
+    #[test]
+    /// OC-R-261 — a `TxProfile` is rejected without a running transaction, with another
+    /// transaction ID and for connector 0.
+    fn ut_tx_profile_without_fitting_transaction_is_rejected() {
+        let with_tx = |connector, tx: i64| {
+            let mut payload = set_profile(1, connector, "TxProfile", 0, 16.0);
+            payload["csChargingProfiles"]["transactionId"] = json!(tx);
+            payload
+        };
+        for (state, payload) in [
+            (two_connectors(), set_profile(1, 1, "TxProfile", 0, 16.0)),
+            (live_two_connectors(), with_tx(1, 7)),
+            (live_two_connectors(), with_tx(0, 42)),
+        ] {
+            let h = handler_with(state);
+            assert_eq!(
+                answer(&h, "SetChargingProfile", payload)["status"],
+                "Rejected"
+            );
+            assert_eq!(h.state.read().profiles, ProfileStore::default());
         }
-        let h = handler_with(s);
+        let h = handler_with(live_two_connectors());
+        install(&h, with_tx(1, 42));
+        assert_eq!(limits(&h, 1).tx, amps(16.0));
+    }
+
+    #[test]
+    /// OC-E-142, OC-R-261 — a `TxProfile` is rejected until the CS has stored the transaction ID of
+    /// the `StartTransaction` answer, and accepted from then on.
+    fn ut_tx_profile_before_the_transaction_id_is_stored_is_rejected() {
+        let h = handler_with(two_connectors());
+        let payload = set_profile(1, 1, "TxProfile", 0, 16.0);
+        assert_eq!(
+            answer(&h, "SetChargingProfile", payload.clone())["status"],
+            "Rejected"
+        );
+        <V1_6 as crate::module::ocpp::client::view::ClientVersion>::apply_post_send(
+            &mut h.state.write(),
+            "StartTransaction",
+            Scope::connector(1),
+            None,
+            &json!({ "transactionId": 42 }),
+        );
+        install(&h, payload);
+        assert_eq!(limits(&h, 1).tx, amps(16.0));
+    }
+
+    #[test]
+    /// OC-R-264 — clearing answers `Accepted` when it removed a profile, else `Unknown`.
+    fn ut_clear_answers_accepted_or_unknown() {
+        let h = handler_with(two_connectors());
+        assert_eq!(clear(&h, json!({})), "Unknown");
+        install(&h, set_profile(1, 1, "TxDefaultProfile", 0, 16.0));
+        assert_eq!(clear(&h, json!({ "id": 9 })), "Unknown");
+        assert_eq!(clear(&h, json!({ "id": 1 })), "Accepted");
+    }
+
+    #[test]
+    /// OC-R-068, OC-R-264 — only the profiles that match every given criterion are removed.
+    fn ut_clear_matches_id_target_purpose_and_level() {
+        let first = dated(set_profile(1, 1, "TxDefaultProfile", 0, 1.0));
+        let second = dated(set_profile(2, 1, "TxDefaultProfile", 1, 2.0));
+        let third = dated(set_profile(3, 1, "ChargePointMaxProfile", 0, 3.0));
+        let fourth = dated(set_profile(4, 2, "TxDefaultProfile", 0, 4.0));
+        let all = [first, second, third, fourth];
+        let h = handler_with(two_connectors());
+        for payload in &all {
+            install(&h, payload.clone());
+        }
+        let stored = |keep: &[usize]| {
+            let payloads: Vec<_> = keep.iter().map(|i| all[*i].clone()).collect();
+            store_of(&payloads)
+        };
+
+        assert_eq!(clear(&h, json!({ "id": 1, "connectorId": 2 })), "Unknown");
+        assert_eq!(h.state.read().profiles, stored(&[0, 1, 2, 3]));
+        let every = json!({ "id": 1, "connectorId": 1,
+            "chargingProfilePurpose": "TxDefaultProfile", "stackLevel": 0 });
+        assert_eq!(clear(&h, every), "Accepted");
+        assert_eq!(h.state.read().profiles, stored(&[1, 2, 3]));
+        assert_eq!(clear(&h, json!({ "connectorId": 2 })), "Accepted");
+        assert_eq!(h.state.read().profiles, stored(&[1, 2]));
+        let max = json!({ "chargingProfilePurpose": "ChargePointMaxProfile" });
+        assert_eq!(clear(&h, max), "Accepted");
+        assert_eq!(h.state.read().profiles, stored(&[1]));
+        assert_eq!(clear(&h, json!({ "stackLevel": 1 })), "Accepted");
+        assert_eq!(h.state.read().profiles, ProfileStore::default());
+    }
+
+    #[test]
+    /// OC-R-072 — ending a transaction removes only its `TxProfile` profiles.
+    fn ut_stop_clears_only_tx_limit() {
+        let default = dated(set_profile(2, 1, "TxDefaultProfile", 0, 10.0));
+        let max = dated(set_profile(3, 1, "ChargePointMaxProfile", 0, 32.0));
+        let h = handler_with(live_two_connectors());
+        install(&h, set_profile(1, 1, "TxProfile", 0, 16.0));
+        install(&h, default.clone());
+        install(&h, max.clone());
+        assert_eq!(limits(&h, 1).tx, amps(16.0));
         drive(&h, "RemoteStopTransaction", json!({ "transactionId": 42 }));
-        let st = h.state.read();
-        let c = st.connector(1).unwrap();
-        assert_eq!(c.limit, None, "TxProfile limit cleared on stop");
-        assert_eq!(c.default_limit, Some(10.0), "default limit persists");
-        assert_eq!(c.max_limit, Some(32.0), "max limit persists");
+        assert_eq!(h.state.read().profiles, store_of(&[default, max]));
+    }
+
+    #[test]
+    /// OC-E-069 — a profile without a limit is accepted and replaces nothing, not even the one
+    /// with its ID.
+    fn ut_profile_without_limit_keeps_the_stored_one() {
+        let stored = dated(set_profile(1, 1, "TxDefaultProfile", 0, 16.0));
+        let h = handler_with(two_connectors());
+        install(&h, stored.clone());
+        let mut empty = set_profile(1, 1, "TxDefaultProfile", 0, 6.0);
+        empty["csChargingProfiles"]["chargingSchedule"]["chargingSchedulePeriod"] = json!([]);
+        install(&h, empty);
+        assert_eq!(limits(&h, 1).default, amps(16.0));
+        assert_eq!(h.state.read().profiles, store_of(&[stored]));
+    }
+
+    #[test]
+    /// OC-E-071 — a clear request without any criterion removes every stored profile.
+    fn ut_clear_without_criteria_removes_everything() {
+        let h = handler_with(live_two_connectors());
+        install(&h, set_profile(1, 1, "TxProfile", 0, 16.0));
+        install(&h, set_profile(2, 2, "TxDefaultProfile", 0, 10.0));
+        install(&h, set_profile(3, 0, "ChargePointMaxProfile", 0, 32.0));
+        assert_eq!(limits(&h, 1).max, amps(32.0));
+        assert_eq!(clear(&h, json!({})), "Accepted");
+        assert_eq!(h.state.read().profiles, ProfileStore::default());
+    }
+
+    #[test]
+    /// OC-E-129 — the first period's limit holds for the whole duration.
+    fn ut_first_period_holds_for_the_whole_duration() {
+        let mut payload = set_profile(1, 1, "TxDefaultProfile", 0, 16.0);
+        let schedule = &mut payload["csChargingProfiles"]["chargingSchedule"];
+        schedule["duration"] = json!(60);
+        schedule["chargingSchedulePeriod"] = json!([
+            { "startPeriod": 0, "limit": 16.0 },
+            { "startPeriod": 30, "limit": 6.0 },
+        ]);
+        let h = handler_with(two_connectors());
+        let before = now_ms();
+        install(&h, payload);
+        assert_eq!(limits_at(&h, 1, before + 45_000).default, amps(16.0));
+        assert_eq!(limits_at(&h, 1, now_ms() + 61_000).default, None);
+    }
+
+    #[test]
+    /// OC-E-130 — a `Recurring` profile runs once.
+    fn ut_recurring_profile_runs_once() {
+        let mut payload = set_profile(1, 1, "TxDefaultProfile", 0, 16.0);
+        payload["csChargingProfiles"]["chargingProfileKind"] = json!("Recurring");
+        payload["csChargingProfiles"]["recurrencyKind"] = json!("Daily");
+        payload["csChargingProfiles"]["chargingSchedule"]["duration"] = json!(60);
+        let h = handler_with(two_connectors());
+        install(&h, payload);
+        let after = now_ms();
+        assert_eq!(limits_at(&h, 1, after).default, amps(16.0));
+        assert_eq!(limits_at(&h, 1, after + 86_401_000).default, None);
+    }
+
+    #[test]
+    /// OC-E-133 — a `TxProfile` without a transaction ID belongs to the running transaction.
+    fn ut_tx_profile_without_transaction_id_uses_the_running_one() {
+        let h = handler_with(live_two_connectors());
+        install(&h, set_profile(1, 1, "TxProfile", 0, 16.0));
+        assert_eq!(limits(&h, 1).tx, amps(16.0));
+        drive(&h, "RemoteStopTransaction", json!({ "transactionId": 42 }));
+        assert_eq!(h.state.read().profiles, ProfileStore::default());
+    }
+
+    #[test]
+    /// OC-R-254 — a lower stack level does not replace the limit of a higher one.
+    fn ut_scenario_higher_stack_level_wins() {
+        let h = handler_with(two_connectors());
+        install(&h, set_profile(1, 1, "TxDefaultProfile", 1, 16.0));
+        install(&h, set_profile(2, 1, "TxDefaultProfile", 0, 6.0));
+        assert_eq!(limits(&h, 1).default, amps(16.0));
+    }
+
+    #[test]
+    /// OC-R-252, OC-R-254 — when a profile's duration is over, the next level applies.
+    fn ut_scenario_ended_profile_hands_over() {
+        let mut short = set_profile(1, 1, "TxDefaultProfile", 1, 16.0);
+        short["csChargingProfiles"]["chargingSchedule"]["duration"] = json!(60);
+        let h = handler_with(two_connectors());
+        install(&h, short);
+        install(&h, set_profile(2, 1, "TxDefaultProfile", 0, 6.0));
+        assert_eq!(limits(&h, 1).default, amps(16.0));
+        assert_eq!(limits_at(&h, 1, now_ms() + 61_000).default, amps(6.0));
+    }
+
+    #[test]
+    /// OC-R-252, OC-R-254 — a profile with a later `startSchedule` counts from then on.
+    fn ut_scenario_future_profile_waits_for_its_start() {
+        let mut later = set_profile(2, 1, "TxDefaultProfile", 1, 16.0);
+        later["csChargingProfiles"]["chargingSchedule"]["startSchedule"] =
+            json!(rfc3339(crate::time::now_unix_ms() + 300_000));
+        let h = handler_with(two_connectors());
+        install(&h, set_profile(1, 1, "TxDefaultProfile", 0, 6.0));
+        install(&h, later);
+        assert_eq!(limits(&h, 1).default, amps(6.0));
+        assert_eq!(limits_at(&h, 1, now_ms() + 360_000).default, amps(16.0));
+    }
+
+    #[test]
+    /// OC-R-068, OC-R-264 — clearing by ID removes that profile once.
+    fn ut_scenario_clear_one_profile_by_id() {
+        let second = dated(set_profile(2, 1, "TxDefaultProfile", 1, 6.0));
+        let h = handler_with(two_connectors());
+        install(&h, set_profile(1, 1, "TxDefaultProfile", 0, 16.0));
+        install(&h, second.clone());
+        assert_eq!(clear(&h, json!({ "id": 1 })), "Accepted");
+        assert_eq!(h.state.read().profiles, store_of(&[second]));
+        assert_eq!(clear(&h, json!({ "id": 1 })), "Unknown");
+    }
+
+    #[test]
+    /// OC-R-261 — a `TxProfile` without a transaction is rejected and changes no limit.
+    fn ut_scenario_tx_profile_without_transaction() {
+        let h = handler_with(two_connectors());
+        install(&h, set_profile(1, 1, "TxDefaultProfile", 0, 6.0));
+        let before = limits(&h, 1);
+        let payload = set_profile(2, 1, "TxProfile", 0, 16.0);
+        assert_eq!(
+            answer(&h, "SetChargingProfile", payload)["status"],
+            "Rejected"
+        );
+        assert_eq!(limits(&h, 1), before);
     }
 
     /// A state whose connectors 1 to 3 read 12.5, 7 and 3 kWh. Each named one holds a transaction
@@ -1149,7 +1536,22 @@ mod tests {
         for &(id, tx) in live {
             let c = s.connector_mut(id).expect("connector exists");
             c.transaction_id = Some(tx);
-            c.limit = Some(16.0);
+            s.profiles.install(ChargingProfile {
+                id,
+                assignment: Assignment::Tx {
+                    id,
+                    transaction: tx.to_string(),
+                },
+                stack_level: 0,
+                start_ms: 0,
+                duration_s: None,
+                valid_from_ms: None,
+                valid_to_ms: None,
+                limit: Limit {
+                    value: 16.0,
+                    unit: ChargingRateUnitEnumType::A,
+                },
+            });
         }
         s
     }
@@ -1165,7 +1567,10 @@ mod tests {
         assert!(h.respond(&action, &mut stops).0.is_ok(), "{name} rejected");
         stops
             .into_iter()
-            .map(|r| {
+            .map(|item| {
+                let AfterAnswer::Stop(r) = item else {
+                    panic!("expected a stop report");
+                };
                 assert_eq!(V1_6::action_name(&r.stop), "StopTransaction");
                 let payload = V1_6::encode_action(&r.stop).expect("stop encodes");
                 (r.connector_id, r.scope, payload)
@@ -1210,8 +1615,8 @@ mod tests {
                 assert_eq!(c.status, "Available");
                 assert_eq!(c.session_energy, 0.0);
                 assert_eq!(c.transaction_id, None);
-                assert_eq!(c.limit, None);
             }
+            assert_eq!(st.profiles, ProfileStore::default());
         }
     }
 
@@ -1379,5 +1784,211 @@ mod tests {
         .await;
         assert_eq!(names(&calls), ["StopTransaction", "StatusNotification"]);
         assert_available(&calls[1], 1);
+    }
+
+    #[test]
+    /// OC-R-072, OC-R-263 — a reset keeps the profiles that are not scoped to a transaction.
+    fn ut_reset_keeps_other_profiles() {
+        let mut s = three_connectors(&[(1, 41)]);
+        let default = ChargingProfile {
+            id: 2,
+            assignment: Assignment::General {
+                purpose: ChargingProfilePurposeEnumType::TxDefaultProfile,
+                id: 1,
+            },
+            stack_level: 0,
+            start_ms: 0,
+            duration_s: None,
+            valid_from_ms: None,
+            valid_to_ms: None,
+            limit: Limit {
+                value: 16.0,
+                unit: ChargingRateUnitEnumType::A,
+            },
+        };
+        s.profiles.install(default.clone());
+        let h = handler_with(s);
+        reports(&h, "Reset", json!({ "type": "Hard" }));
+        let mut expected = ProfileStore::default();
+        expected.install(default);
+        assert_eq!(h.state.read().profiles, expected);
+    }
+
+    fn trigger(payload: serde_json::Value) -> Action16 {
+        V1_6::decode_call("TriggerMessage", payload).expect("action decodes")
+    }
+
+    /// The answered status and the messages to send after it.
+    fn trigger_answer(h: &CsStateHandler, requested: &str) -> (String, Vec<TriggeredMessage>) {
+        let mut after = Vec::new();
+        let response = h
+            .respond(
+                &trigger(json!({ "requestedMessage": requested })),
+                &mut after,
+            )
+            .0
+            .expect("answered");
+        let response = V1_6::encode_response(&response).expect("response encodes");
+        let messages = after
+            .into_iter()
+            .map(|item| {
+                let AfterAnswer::Trigger(message) = item else {
+                    panic!("expected a triggered message");
+                };
+                message
+            })
+            .collect();
+        (
+            response["status"].as_str().expect("status").to_string(),
+            messages,
+        )
+    }
+
+    #[test]
+    /// OC-R-232, OC-R-237, OC-R-242, OC-E-118 — the four supported messages are `Accepted`, the
+    /// others `NotImplemented`, no target covers every connector, and without one there is nothing
+    /// to report.
+    fn ut_trigger_answers() {
+        use TriggeredMessage::{BootNotification, Heartbeat, MeterValues, StatusNotification};
+
+        let connector = |connector| crate::module::ocpp::config::device::ConnectorRef {
+            evse: None,
+            connector,
+        };
+        let h = handler_with(two_connectors());
+        for (requested, messages) in [
+            ("BootNotification", vec![BootNotification]),
+            ("Heartbeat", vec![Heartbeat]),
+            (
+                "MeterValues",
+                vec![MeterValues(connector(1)), MeterValues(connector(2))],
+            ),
+            (
+                "StatusNotification",
+                vec![
+                    StatusNotification(connector(1)),
+                    StatusNotification(connector(2)),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                trigger_answer(&h, requested),
+                ("Accepted".to_string(), messages),
+                "{requested}"
+            );
+        }
+        for requested in [
+            "DiagnosticsStatusNotification",
+            "FirmwareStatusNotification",
+        ] {
+            assert_eq!(
+                trigger_answer(&h, requested),
+                ("NotImplemented".to_string(), vec![]),
+                "{requested}"
+            );
+        }
+
+        let mut empty = CsState::default();
+        empty.connectors.clear();
+        let h = handler_with(empty);
+        for requested in ["MeterValues", "StatusNotification"] {
+            assert_eq!(
+                trigger_answer(&h, requested),
+                ("Rejected".to_string(), vec![]),
+                "{requested}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    /// OC-E-120 — a follow-up dropped before it runs sends none of the triggered messages.
+    async fn ut_dropped_trigger_follow_up_sends_nothing() {
+        let messages = Arc::new(tokio::sync::RwLock::new(Vec::<OcppMessage>::new()));
+        let handler = CsStateHandler::new(
+            Arc::new(AtomicBool::new(false)),
+            messages.clone(),
+            Arc::new(RwLock::new(two_connectors())),
+            OcppSender::<V1_6>::detached(messages.clone()),
+        );
+        let (answer, follow_up) = handler
+            .handle_call_with_follow_up(trigger(json!({ "requestedMessage": "MeterValues" })))
+            .await;
+        assert!(answer.is_ok());
+        drop(follow_up.expect("a follow-up for the triggered messages"));
+        assert!(
+            messages
+                .read()
+                .await
+                .iter()
+                .all(|m| m.name != "MeterValues")
+        );
+    }
+
+    fn trigger_status(response: &Response16) -> serde_json::Value {
+        V1_6::encode_response(response).expect("response encodes")["status"].clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-230, OC-R-231, OC-R-242, OC-R-245 — a trigger for one connector's status sends that
+    /// status and no other Call.
+    async fn it_trigger_reports_one_connector() {
+        let mut state = two_connectors();
+        state.connector_mut(1).expect("connector exists").status = "Faulted".to_string();
+        let (response, calls) = calls_after(
+            state,
+            trigger(json!({ "requestedMessage": "StatusNotification", "connectorId": 1 })),
+            Fault::None,
+            None,
+            1,
+        )
+        .await;
+        assert_eq!(trigger_status(&response), "Accepted");
+        assert_eq!(names(&calls), ["StatusNotification"]);
+        assert_eq!(calls[0].1["connectorId"], 1);
+        assert_eq!(calls[0].1["status"], "Faulted");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-230, OC-R-232, OC-R-233, OC-R-238, OC-R-239, OC-R-242, OC-R-245 — a trigger naming no
+    /// connector sends one `MeterValues` per connector in list order, without a transaction.
+    async fn it_trigger_sends_meter_values_per_connector() {
+        let (response, calls) = calls_after(
+            two_connectors(),
+            trigger(json!({ "requestedMessage": "MeterValues" })),
+            Fault::None,
+            None,
+            2,
+        )
+        .await;
+        assert_eq!(trigger_status(&response), "Accepted");
+        assert_eq!(names(&calls), ["MeterValues", "MeterValues"]);
+        assert_eq!(calls[0].1["connectorId"], 1);
+        assert_eq!(calls[1].1["connectorId"], 2);
+        for (_, payload) in &calls {
+            let samples = payload["meterValue"][0]["sampledValue"]
+                .as_array()
+                .expect("samples");
+            assert!(!samples.is_empty());
+            assert!(samples.iter().all(|s| s["context"] == "Trigger"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-E-125 — a rejected or unanswered triggered message does not stop the rest.
+    async fn it_failed_triggered_message_does_not_stop_the_rest() {
+        for (fault, timeout_ms) in [
+            (Fault::Reject("MeterValues"), None),
+            (Fault::NoAnswer("MeterValues"), Some(200)),
+        ] {
+            let (_, calls) = calls_after(
+                two_connectors(),
+                trigger(json!({ "requestedMessage": "MeterValues" })),
+                fault,
+                timeout_ms,
+                2,
+            )
+            .await;
+            assert_eq!(names(&calls), ["MeterValues", "MeterValues"]);
+        }
     }
 }

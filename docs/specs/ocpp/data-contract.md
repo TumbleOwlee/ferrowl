@@ -85,7 +85,7 @@ A typed dialog **always** also offers a raw-JSON mode, prefilled from the curren
 ### Assemblers
 
 - **Flat** — rows assemble directly into a flat JSON object (OC-R-094).
-- **Nested** — a few flat rows folded into a full nested request by a custom assembler (OC-R-093). Used where a nested required shape is driven by a handful of scalars (installing a charging profile from connector id, limit, purpose, stack level, rate unit; pushing a local auth list from version, update type, one id tag).
+- **Nested** — a few flat rows folded into a full nested request by a custom assembler (OC-R-093, OC-R-269). Used where a nested required shape is driven by a handful of scalars (installing a charging profile from connector id, profile id, limit, purpose, stack level, rate unit; pushing a local auth list from version, update type, one id tag).
 
 ### State-driven actions
 
@@ -139,7 +139,8 @@ State split by level, shared between the view, the inbound handler, and the Lua 
 | charging state (2.x only) | `Charging State` | the OCPP 2.x `ChargingStateEnumType`, default `Idle`, reported in every client-built `TransactionEvent` | OC-R-198, OC-R-199, OC-R-202, OC-R-203, SC-R-085 |
 | RFID tag | `RFID` | id tag this connector presents | OC-R-058, SC-R-085 |
 | transaction | — | 1.6: integer id assigned by the CSMS. 2.x: locally minted string id plus sequence counter and *confirmed* flag. The id and the counter also feed a script's raw `TransactionEvent` | OC-R-058, OC-R-070, OC-R-270, OC-R-271 |
-| charging limits | `Charge Limit`, `Default Charge Limit`, `Max Charge Limit`; 2.x also `External Charge Limit` | one per charging-profile purpose (transaction, default, maximum, and — 2.x only — external constraints), each with its own rate unit | OC-R-058, SC-R-085 |
+| charging limits | `Charge Limit`, `Default Charge Limit`, `Max Charge Limit`; 2.x also `External Charge Limit` | read-only, computed from the stored charging profiles. Each field has its own rate unit. `Charge Limit` is `TxProfile`. `Default Charge Limit` is `TxDefaultProfile`. `Max Charge Limit` is `ChargePointMaxProfile` in 1.6 and `ChargingStationMaxProfile` in 2.x. `External Charge Limit` is `ChargingStationExternalConstraints`. It exists in 2.x only. | OC-R-058, OC-R-254, OC-R-262, SC-R-085 |
+| effective charging limit | `Effective Charge Limit` | read-only, the lowest limit that applies now, with its unit | OC-R-258, SC-R-085 |
 | reservation | `Reserved RFID`, `Reservation ID` | id tag + reservation id of a connector-level reservation | OC-R-058, SC-R-085 |
 
 ### Level semantics
@@ -147,7 +148,7 @@ State split by level, shared between the view, the inbound handler, and the Lua 
 - 1.6: connector id `0` = the charge point. 2.x: absent EVSE target (or EVSE id `0`) = the charging station (OC-R-063).
 - An inbound Call with a top-level connector/EVSE id the station lacks is rejected; `0` and absent always valid (OC-R-063).
 - 2.x auto-`MeterValues` transmit only once the CSMS has **confirmed** the transaction start, so a failed start never leaks meter readings. 1.6 transmits as soon as a transaction id exists (OC-R-061, OC-R-070).
-- Ending a transaction clears the transaction-scoped limit only; default and maximum persist (OC-R-136).
+- Ending a transaction removes only its `TxProfile` profiles. All other stored charging profiles persist (OC-R-072).
 
 ---
 
@@ -199,7 +200,7 @@ The CSMS answers CS-originated Calls with the `Default`-derived response, except
 | authorization | accept/reject status, gated by RFID accept-lists | OC-R-073, OC-R-074, OC-R-075, OC-R-076 |
 | transaction start | freshly minted unique transaction id plus accept/reject status | OC-R-073 |
 
-The CS answers CSMS-originated Calls from its own state where modelled (configuration read/write, reset, availability, reservations, remote start/stop, charging-profile set/clear, unlock), default-accepting everything else.
+The CS answers CSMS-originated Calls from its own state where modelled (configuration read/write, reset, availability, reservations, remote start/stop, charging-profile set/clear, unlock, message trigger), default-accepting everything else.
 
 ---
 
