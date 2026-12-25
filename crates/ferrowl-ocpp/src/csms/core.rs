@@ -12,6 +12,7 @@ use super::command::ConnCommand;
 use super::registry::{ConnectionId, ConnectionRegistry};
 use crate::action::Version;
 use crate::conn::{Connection, InboundDispatch};
+use crate::cs::FollowUp;
 use crate::error::CallError;
 use crate::log::LogFn;
 
@@ -27,8 +28,9 @@ impl<V: Version, H: CsmsActionHandler<V>> InboundDispatch<V> for CsmsDispatch<V,
     fn handle(
         &self,
         action: V::Action,
-    ) -> impl Future<Output = Result<V::Response, CallError>> + Send {
-        self.handler.handle_call(self.conn, action)
+    ) -> impl Future<Output = (Result<V::Response, CallError>, Option<FollowUp>)> + Send {
+        let answer = self.handler.handle_call(self.conn, action);
+        async move { (answer.await, None) }
     }
 }
 

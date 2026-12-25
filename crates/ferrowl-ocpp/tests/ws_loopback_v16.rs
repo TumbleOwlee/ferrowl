@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use ferrowl_ocpp::cs::{self, CsActionHandler};
 use ferrowl_ocpp::csms::{self, CsmsActionHandler};
-use ferrowl_ocpp::{Action16, CallError, CallErrorCode, Response16, V1_6};
+use ferrowl_ocpp::{Action16, CallError, CallErrorCode, Response16, V1_6, Version};
 use ferrowl_test_support::{wait_until, within};
 use serde_json::json;
 use tokio::time::sleep;
@@ -302,6 +302,212 @@ async fn terminate_does_not_block_on_in_flight_handler() {
             .await
             .expect("terminate() must not block on the in-flight handler")
             .expect("client terminate failed");
+
+        server.terminate().await.expect("server terminate failed");
+    })
+    .await;
+}
+
+/// CS handler whose answer to `RemoteStopTransaction` carries a follow-up that sends a
+/// `StopTransaction` over the client's own command channel.
+#[derive(Clone)]
+struct FollowUpCs {
+    cmd_tx: Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<cs::Command<V1_6>>>>,
+}
+
+impl CsActionHandler<V1_6> for FollowUpCs {
+    async fn handle_call(&self, _action: Action16) -> Result<Response16, CallError> {
+        Ok(<V1_6 as Version>::default_response("RemoteStopTransaction").unwrap())
+    }
+
+    async fn handle_call_with_follow_up(
+        &self,
+        action: Action16,
+    ) -> (Result<Response16, CallError>, Option<cs::FollowUp>) {
+        let answer = self.handle_call(action).await;
+        let cmd_tx = self
+            .cmd_tx
+            .get()
+            .expect("sender stored before the Call")
+            .clone();
+        let follow_up: cs::FollowUp = Box::pin(async move {
+            let stop = Action16::StopTransaction(
+                serde_json::from_value(json!({
+                    "meterStop": 0,
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "transactionId": 7
+                }))
+                .unwrap(),
+            );
+            let _ = cs::Client::<V1_6>::call_via(&cmd_tx, stop).await;
+        });
+        (answer, Some(follow_up))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// OC-R-216 — the answer is on the wire before the Call the follow-up sends.
+async fn it_follow_up_is_sent_after_the_answer() {
+    within(TEST_LIMIT, async {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ocpp/CS003", listener.local_addr().unwrap());
+        let cmd_tx = Arc::new(std::sync::OnceLock::new());
+
+        let builder = cs::ClientBuilder::<V1_6>::new(
+            Arc::new(tokio::sync::RwLock::new(cs::Config {
+                extra_headers: Vec::new(),
+                url,
+                reconnect: true,
+                timeout_ms: 2000,
+                basic_auth: None,
+                tls: Default::default(),
+            })),
+            ferrowl_ocpp::new_self_signed_cache(),
+        );
+        let accept = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            // The callback's signature is tungstenite's. Remove once its error response is small
+            // enough for clippy or is boxed.
+            #[allow(clippy::result_large_err)]
+            tokio_tungstenite::accept_hdr_async(stream, |_: &Request, mut res: Response| {
+                res.headers_mut()
+                    .insert("Sec-WebSocket-Protocol", "ocpp1.6".parse().unwrap());
+                Ok(res)
+            })
+            .await
+            .expect("handshake failed")
+        };
+        let connect = builder.spawn(
+            FollowUpCs {
+                cmd_tx: cmd_tx.clone(),
+            },
+            sink(),
+            sink(),
+        );
+        let (client, mut ws) = tokio::join!(connect, accept);
+        let client = client.expect("client failed to connect");
+        cmd_tx.set(client.sender()).expect("sender stored once");
+
+        ws.send(Message::text(
+            r#"[2,"1","RemoteStopTransaction",{"transactionId":7}]"#,
+        ))
+        .await
+        .expect("send failed");
+
+        let mut frames = Vec::new();
+        while frames.len() < 2 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap_or_else(|_| panic!("frame missing after {frames:?}"))
+                .expect("stream closed")
+                .expect("websocket error");
+            if let Message::Text(text) = frame {
+                frames.push(text.as_str().to_owned());
+            }
+        }
+        assert!(frames[0].starts_with(r#"[3,"1""#), "{frames:?}");
+        let call: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
+        assert_eq!((&call[0], &call[2]), (&json!(2), &json!("StopTransaction")));
+
+        client.terminate().await.expect("client terminate failed");
+    })
+    .await;
+}
+
+/// CS handler whose follow-up reports that it started, then waits until it is released.
+#[derive(Clone)]
+struct BlockingFollowUpCs {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    finished: Arc<AtomicBool>,
+}
+
+impl CsActionHandler<V1_6> for BlockingFollowUpCs {
+    async fn handle_call(&self, _action: Action16) -> Result<Response16, CallError> {
+        Ok(<V1_6 as Version>::default_response("RemoteStopTransaction").unwrap())
+    }
+
+    async fn handle_call_with_follow_up(
+        &self,
+        action: Action16,
+    ) -> (Result<Response16, CallError>, Option<cs::FollowUp>) {
+        let answer = self.handle_call(action).await;
+        let this = self.clone();
+        let follow_up: cs::FollowUp = Box::pin(async move {
+            this.started.notify_one();
+            this.release.notified().await;
+            this.finished.store(true, Ordering::SeqCst);
+        });
+        (answer, Some(follow_up))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// OC-E-105 — a teardown drops the unfinished follow-up, so it sends nothing later.
+async fn it_teardown_drops_the_follow_up() {
+    within(TEST_LIMIT, async {
+        let server = start_server().await;
+        let url = format!(
+            "ws://{}/ocpp/CS004",
+            wait_until(
+                "CSMS listener bind",
+                Duration::from_millis(20),
+                Duration::from_secs(10),
+                || server.local_addr()
+            )
+            .await
+        );
+
+        let handler = BlockingFollowUpCs {
+            started: Default::default(),
+            release: Default::default(),
+            finished: Default::default(),
+        };
+        let client = cs::ClientBuilder::<V1_6>::new(
+            Arc::new(tokio::sync::RwLock::new(cs::Config {
+                extra_headers: Vec::new(),
+                url,
+                reconnect: true,
+                timeout_ms: 2000,
+                basic_auth: None,
+                tls: Default::default(),
+            })),
+            ferrowl_ocpp::new_self_signed_cache(),
+        )
+        .spawn(handler.clone(), sink(), sink())
+        .await
+        .expect("client failed to connect");
+
+        let conn = wait_until(
+            "CS connection",
+            Duration::from_millis(20),
+            Duration::from_secs(10),
+            || server.registry().connection_ids().first().copied(),
+        )
+        .await;
+        let remote_stop = Action16::RemoteStopTransaction(
+            serde_json::from_value(json!({ "transactionId": 7 })).unwrap(),
+        );
+        server
+            .send(csms::Command::SendToConnection(conn, remote_stop))
+            .await
+            .expect("send failed");
+
+        tokio::time::timeout(Duration::from_secs(5), handler.started.notified())
+            .await
+            .expect("the follow-up never ran");
+
+        tokio::time::timeout(Duration::from_millis(500), client.terminate())
+            .await
+            .expect("terminate() must not block on the follow-up")
+            .expect("client terminate failed");
+        handler.release.notify_one();
+        sleep(Duration::from_millis(100)).await;
+        assert!(!handler.finished.load(Ordering::SeqCst));
 
         server.terminate().await.expect("server terminate failed");
     })

@@ -335,6 +335,23 @@ pub(crate) fn apply_edit(s: &mut CsState, edit: &EditOverlay, value: ResolvedEdi
     }
 }
 
+fn status_notification(evse_id: i64, connector_id: i64, status: &str) -> serde_json::Value {
+    serde_json::json!({
+        "timestamp": rfc3339_now(),
+        "connectorStatus": status,
+        "evseId": evse_id,
+        "connectorId": connector_id,
+    })
+}
+
+pub(crate) fn connector_status_payload(
+    s: &CsState,
+    connector_id: i64,
+) -> Option<serde_json::Value> {
+    s.connector(connector_id)
+        .map(|c| status_notification(c.evse_id, c.connector_id, &c.status))
+}
+
 pub(crate) fn state_payload(s: &CsState, name: &str, scope: Scope) -> serde_json::Value {
     let conn = scope
         .evse
@@ -361,12 +378,9 @@ pub(crate) fn state_payload(s: &CsState, name: &str, scope: Scope) -> serde_json
             "evseId": evse,
             "meterValue": conn.map(super::v2_0_1::state::ConnectorState::meter_value_json).unwrap_or(serde_json::json!([])),
         }),
-        "StatusNotification" => serde_json::json!({
-            "timestamp": rfc3339_now(),
-            "connectorStatus": conn.map_or_default(|c| c.status.clone()),
-            "evseId": evse,
-            "connectorId": cid,
-        }),
+        "StatusNotification" => {
+            status_notification(evse, cid, conn.map_or("", |c| c.status.as_str()))
+        }
         _ => serde_json::json!({}),
     }
 }
@@ -396,14 +410,10 @@ pub(crate) fn start_event(s: &mut CsState, scope: Scope) -> serde_json::Value {
 /// Build a `TransactionEvent(Ended)` for the connector resolved from `scope`, or `None` if idle.
 pub(crate) fn stop_event(s: &mut CsState, scope: Scope) -> Option<serde_json::Value> {
     let i = connector_index(s, scope)?;
-    let tx = s.connectors[i].transaction_id.clone()?;
-    let seq = s.connectors[i].next_seq();
-    s.connectors[i].status = "Available".to_string();
-    s.connectors[i].transaction_id = None;
-    s.connectors[i].charging_state = ChargingState::Idle;
-    s.connectors[i].limit = None;
-    s.connectors[i].tx_confirmed = false;
-    let c = &s.connectors[i];
+    let c = &mut s.connectors[i];
+    c.transaction_id.as_ref()?;
+    let seq = c.next_seq();
+    let tx = c.end_tx()?;
     Some(serde_json::json!({
         "eventType": "Ended",
         "timestamp": rfc3339_now(),
