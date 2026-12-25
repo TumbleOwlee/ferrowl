@@ -153,6 +153,7 @@ fn demo_ocpp_tab(name: String, version: OcppVersion, role: OcppRole, port: u16) 
         path: "/ocpp/cp001".into(),
         timeout_ms: None,
         reconnect: None,
+        auto_boot: None,
         security: Default::default(),
     };
     let device = OcppDeviceConfig::from_spec(&spec, Vec::new());

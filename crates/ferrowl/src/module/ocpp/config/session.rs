@@ -108,6 +108,10 @@ pub struct OcppSpec {
     /// (OC-R-083). `None` falls back to the default (on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect: Option<bool>,
+    /// Send `BootNotification` automatically after each connection (OC-R-210). `None` = on.
+    /// Ignored for the server role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_boot: Option<bool>,
     /// Websocket transport security (Basic Auth / TLS / mTLS); defaults to plain `ws://`.
     #[serde(default, skip_serializing_if = "OcppSecurityConfig::is_empty")]
     pub security: OcppSecurityConfig,
@@ -162,6 +166,7 @@ impl OcppSpec {
             path: module.path.clone(),
             timeout_ms: device.timeout_ms,
             reconnect: device.reconnect,
+            auto_boot: device.auto_boot,
             security: device.security.clone(),
         }
     }
@@ -228,6 +233,7 @@ mod tests {
                     path: String::new(),
                     timeout_ms: None,
                     reconnect: None,
+                    auto_boot: None,
                     security: OcppSecurityConfig::default(),
                 };
                 assert_eq!(spec.version, version);
@@ -263,6 +269,29 @@ mod tests {
     }
 
     #[test]
+    /// OC-R-216 — the runtime spec takes the automatic boot switch from the device config.
+    fn ut_from_parts_carries_auto_boot() {
+        use super::super::device::OcppDeviceConfig;
+
+        let module = OcppModuleSpec {
+            name: "cs".into(),
+            device: "dev.toml".into(),
+            protocol: OcppProtocol::Ws,
+            ip: "127.0.0.1".into(),
+            port: 9000,
+            path: String::new(),
+        };
+        let device = OcppDeviceConfig {
+            auto_boot: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            OcppSpec::from_parts(&module, &device).auto_boot,
+            Some(false)
+        );
+    }
+
+    #[test]
     /// OC-R-081 — the session entry carries the endpoint (scheme, ip, port, path), from which the connection URL is built.
     fn ut_protocol_display_and_url() {
         let spec = OcppSpec {
@@ -275,6 +304,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
         assert_eq!(spec.url(), "ws://127.0.0.1:9000");
@@ -312,6 +342,7 @@ mod tests {
             path: "/ocpp/cp001".into(),
             timeout_ms: Some(5000),
             reconnect: None,
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
         let mut v = serde_json::to_value(&spec).unwrap();
@@ -336,6 +367,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security,
         }
     }

@@ -423,6 +423,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(1000),
             reconnect: None,
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
 
@@ -474,6 +475,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(1000),
             reconnect: None,
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
 
@@ -580,6 +582,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(1000),
             reconnect: None,
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
         let mut backend = OcppServer::<ferrowl_ocpp::V1_6>::new(log.clone());

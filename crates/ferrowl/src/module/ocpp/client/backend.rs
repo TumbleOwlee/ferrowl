@@ -647,6 +647,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(200),
             reconnect,
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         }
     }
@@ -707,6 +708,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(200),
             reconnect: None,
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
 
@@ -751,6 +753,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(200),
             reconnect: None, // defaults to true (OC-R-048)
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
 
@@ -810,6 +813,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(200),
             reconnect: None, // defaults to true (OC-R-048)
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
 
@@ -872,6 +876,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(200),
             reconnect: Some(false),
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
 
@@ -923,6 +928,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(200),
             reconnect: Some(true),
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
 
@@ -1061,6 +1067,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(2000),
             reconnect: Some(true),
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
 
@@ -1215,6 +1222,7 @@ mod tests {
             path: "/ocpp/CS001".to_owned(),
             timeout_ms: Some(200),
             reconnect: Some(true),
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
         let log = test_log();

@@ -398,6 +398,7 @@ impl OcppSetupDialog {
             path,
             timeout_ms: None,
             reconnect,
+            auto_boot: None,
             security,
         })
     }
@@ -988,6 +989,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: Default::default(),
         };
         let d = OcppSetupDialog::edit(&spec, device_path.to_str().unwrap(), &[]);
@@ -1017,6 +1019,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: Default::default(),
         };
         let d_a = OcppSetupDialog::edit(&spec, device_a.to_str().unwrap(), &[]);
@@ -1062,6 +1065,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: Some(false),
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
         let dialog = OcppSetupDialog::edit(&spec, "device.toml", &[]);
@@ -1111,6 +1115,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: security.clone(),
         };
         let d = OcppSetupDialog::edit(&spec, "", &[]);
@@ -1284,6 +1289,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: OcppSecurityConfig {
                 username: Some("cp001".into()),
                 password: Some("s3cret".into()),
@@ -1317,6 +1323,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: OcppSecurityConfig {
                 tls: crate::module::ocpp::config::device::OcppTlsConfig {
                     client: policy.clone(),
@@ -1354,6 +1361,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: OcppSecurityConfig {
                 username: Some("cp001".into()),
                 password: None,
@@ -1789,6 +1797,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: OcppSecurityConfig {
                 tls: crate::module::ocpp::config::device::OcppTlsConfig {
                     server: ServerTlsPolicy::Mutual {
@@ -1823,6 +1832,7 @@ mod tests {
             path: "/ocpp/cp001".into(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: OcppSecurityConfig {
                 tls: crate::module::ocpp::config::device::OcppTlsConfig {
                     client: ClientTlsPolicy::Tls {
@@ -2342,6 +2352,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: OcppSecurityConfig::default(),
         };
         let headers = vec![header("X-Tenant", "acme-1")];
@@ -2607,6 +2618,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: Some(false),
+            auto_boot: None,
             security: OcppSecurityConfig {
                 tls: crate::module::ocpp::config::device::OcppTlsConfig {
                     client: ClientTlsPolicy::Mutual {
@@ -2748,6 +2760,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: Default::default(),
         };
         let d = OcppSetupDialog::edit(&spec, "device.toml", &[]);
@@ -2774,6 +2787,7 @@ mod tests {
             path: String::new(),
             timeout_ms: None,
             reconnect: None,
+            auto_boot: None,
             security: Default::default(),
         };
         let headers = vec![ferrowl_ocpp::HeaderDef {
