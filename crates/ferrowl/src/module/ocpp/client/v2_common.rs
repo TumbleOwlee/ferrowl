@@ -410,14 +410,10 @@ pub(crate) fn start_event(s: &mut CsState, scope: Scope) -> serde_json::Value {
 /// Build a `TransactionEvent(Ended)` for the connector resolved from `scope`, or `None` if idle.
 pub(crate) fn stop_event(s: &mut CsState, scope: Scope) -> Option<serde_json::Value> {
     let i = connector_index(s, scope)?;
-    let tx = s.connectors[i].transaction_id.clone()?;
-    let seq = s.connectors[i].next_seq();
-    s.connectors[i].status = "Available".to_string();
-    s.connectors[i].transaction_id = None;
-    s.connectors[i].charging_state = ChargingState::Idle;
-    s.connectors[i].limit = None;
-    s.connectors[i].tx_confirmed = false;
-    let c = &s.connectors[i];
+    let c = &mut s.connectors[i];
+    c.transaction_id.as_ref()?;
+    let seq = c.next_seq();
+    let tx = c.end_tx()?;
     Some(serde_json::json!({
         "eventType": "Ended",
         "timestamp": rfc3339_now(),

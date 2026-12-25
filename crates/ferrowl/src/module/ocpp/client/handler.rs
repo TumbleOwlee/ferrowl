@@ -18,12 +18,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::RwLock;
 use serde_json::Value;
 
-use ferrowl_ocpp::cs::CsActionHandler;
+use ferrowl_ocpp::cs::{CsActionHandler, FollowUp};
 use ferrowl_ocpp::{CallError, CallErrorCode, Version};
 
-use crate::module::ocpp::client::backend::{Dir, Messages, OcppMessage, OcppSender, push_capped};
+use crate::module::ocpp::client::backend::{
+    Dir, Messages, OcppMessage, OcppSender, StopReport, push_capped, send_stop_reports,
+};
 use crate::module::ocpp::client::v2_0_1::state::CsState;
 use crate::module::ocpp::client::v2_common::{inbound_scope, unknown_evse};
+use crate::module::ocpp::client::view::ClientVersion;
 use crate::module::ocpp::lock::HasState;
 use crate::module::ocpp::wire_log::{encode_action_or_log, encode_response_or_log};
 
@@ -37,6 +40,7 @@ pub trait Inbound: Version {
         state: &Arc<RwLock<CsState>>,
         sender: &OcppSender<Self>,
         action: &Self::Action,
+        stops: &mut Vec<StopReport<Self>>,
     ) -> (Result<Self::Response, CallError>, String)
     where
         Self: Sized;
@@ -77,16 +81,25 @@ impl<V: Version> HasState for CsStateHandler<V> {
     }
 }
 
-impl<V: Inbound> CsActionHandler<V> for CsStateHandler<V> {
+impl<V: Inbound + ClientVersion<Cs = CsState>> CsActionHandler<V> for CsStateHandler<V> {
     fn handle_call(
         &self,
         action: V::Action,
     ) -> impl Future<Output = Result<V::Response, CallError>> + Send {
+        let answer = self.handle_call_with_follow_up(action);
+        async move { answer.await.0 }
+    }
+
+    fn handle_call_with_follow_up(
+        &self,
+        action: V::Action,
+    ) -> impl Future<Output = (Result<V::Response, CallError>, Option<FollowUp>)> + Send {
         let name = V::action_name(&action).to_string();
         let request = encode_action_or_log::<V>(&action);
         // Reject Calls targeting an EVSE this station does not have. `with_state` drops the read
         // guard before `respond()` runs (which takes its own write lock) — holding both deadlocks.
         let unknown = self.with_state(|s| unknown_evse(&request, s));
+        let mut stops = Vec::new();
         let (result, context) = match unknown {
             Some(e) => (
                 Err(CallError::new(
@@ -95,7 +108,7 @@ impl<V: Inbound> CsActionHandler<V> for CsStateHandler<V> {
                 )),
                 format!("unknown evse {e}"),
             ),
-            None => V::respond(&self.state, &self.sender, &action),
+            None => V::respond(&self.state, &self.sender, &action, &mut stops),
         };
         let reply_payload = match &result {
             Ok(resp) => encode_response_or_log::<V>(resp),
@@ -104,6 +117,13 @@ impl<V: Inbound> CsActionHandler<V> for CsStateHandler<V> {
         let ok = result.is_ok();
         let scope = inbound_scope(&request);
         let messages = self.messages.clone();
+        let follow_up = (!stops.is_empty()).then(|| {
+            Box::pin(send_stop_reports(
+                self.sender.clone(),
+                self.state.clone(),
+                stops,
+            )) as FollowUp
+        });
         async move {
             let mut guard = messages.write().await;
             push_capped(
@@ -122,7 +142,7 @@ impl<V: Inbound> CsActionHandler<V> for CsStateHandler<V> {
                 OcppMessage::new_scoped(scope, Dir::Out, name, reply_payload, Some(ok), context),
             );
             drop(guard);
-            result
+            (result, follow_up)
         }
     }
 
@@ -145,7 +165,9 @@ impl<V: Inbound> CsActionHandler<V> for CsStateHandler<V> {
 mod tests {
     use super::*;
     use crate::module::ocpp::client::backend::OcppMessage;
+    use crate::module::ocpp::client::backend::testing::{Calls, Fault, start_csms};
     use crate::module::ocpp::client::v2_0_1::state::{ChargingState, CsState};
+    use crate::module::ocpp::client::view::ClientVersion;
     use crate::module::ocpp::scope::Scope;
     use ferrowl_ocpp::{V2_0_1, V2_1, Version};
     use serde_json::json;
@@ -162,7 +184,7 @@ mod tests {
 
     /// Connect a real `OcppClient<V>` to the CSMS bound at `server`, backed by `state`, waiting for
     /// it to come online. The handler's `sender` is captured before `start()`.
-    async fn connected_client<V: Inbound>(
+    async fn connected_client<V: Inbound + ClientVersion<Cs = CsState>>(
         server: &ferrowl_ocpp::csms::Server<V>,
         version: crate::module::ocpp::config::session::OcppVersion,
         state: Arc<RwLock<CsState>>,
@@ -248,7 +270,9 @@ mod tests {
     fn drive<V: Inbound>(h: &CsStateHandler<V>, name: &str, payload: serde_json::Value) {
         let action = V::decode_call(name, payload).expect("action decodes");
         assert!(
-            V::respond(&h.state, &h.sender, &action).0.is_ok(),
+            V::respond(&h.state, &h.sender, &action, &mut Vec::new())
+                .0
+                .is_ok(),
             "{name} rejected"
         );
     }
@@ -260,7 +284,7 @@ mod tests {
         payload: serde_json::Value,
     ) -> (serde_json::Value, String) {
         let action = V::decode_call(name, payload).expect("action decodes");
-        let (resp, ctx) = V::respond(&h.state, &h.sender, &action);
+        let (resp, ctx) = V::respond(&h.state, &h.sender, &action, &mut Vec::new());
         (
             V::encode_response(&resp.expect("accepted")).expect("encodes"),
             ctx,
@@ -397,7 +421,6 @@ mod tests {
 
     /// CSMS handler answering `TransactionEvent`/`StatusNotification` (2.0.1), recording the
     /// ordered list of Call names it receives into `calls` and notifying `notify` once it sees
-    /// `StatusNotification`.
     struct RecordingCsms201 {
         calls: Arc<parking_lot::Mutex<Vec<String>>>,
         notify: Arc<tokio::sync::Notify>,
@@ -876,7 +899,7 @@ mod tests {
             json!({ "requestId": 1, "reportBase": "FullInventory" }),
         )
         .expect("action decodes");
-        let (resp, ctx) = V2_0_1::respond(&h.state, &h.sender, &action);
+        let (resp, ctx) = V2_0_1::respond(&h.state, &h.sender, &action, &mut Vec::new());
         assert!(resp.is_ok());
         assert_eq!(ctx, "default-accepted");
     }
@@ -969,7 +992,6 @@ mod tests {
 
     /// CSMS handler answering `TransactionEvent`/`StatusNotification` (2.1), recording the ordered
     /// list of Call names it receives into `calls` and notifying `notify` once it sees
-    /// `StatusNotification`.
     struct RecordingCsms21 {
         calls: Arc<parking_lot::Mutex<Vec<String>>>,
         notify: Arc<tokio::sync::Notify>,
@@ -1246,8 +1268,378 @@ mod tests {
             json!({ "requestId": 1, "reportBase": "FullInventory" }),
         )
         .expect("action decodes");
-        let (resp, ctx) = V2_1::respond(&h.state, &h.sender, &action);
+        let (resp, ctx) = V2_1::respond(&h.state, &h.sender, &action, &mut Vec::new());
         assert!(resp.is_ok());
         assert_eq!(ctx, "default-accepted");
+    }
+
+    /// Connectors on EVSE 1, 2 and 3 reading 12.5, 7 and 3 kWh. Each named EVSE holds the
+    /// transaction `tx-<evse>` with a transaction-scoped limit.
+    fn three_evses(live: &[i64]) -> CsState {
+        let mut s = two_evses();
+        s.add_connector(3, 3);
+        for c in &mut s.connectors {
+            c.total_energy = [12.5, 7.0, 3.0][(c.evse_id - 1) as usize];
+            c.session_energy = 1.5;
+            c.status = "Occupied".to_string();
+            c.charging_state = ChargingState::Charging;
+            c.seq_no = 3;
+            if live.contains(&c.evse_id) {
+                c.transaction_id = Some(format!("tx-{}", c.evse_id));
+                c.limit = Some(16.0);
+            }
+        }
+        s
+    }
+
+    /// Drive `name` through `respond` and return each stop report as connector, scope and payload.
+    fn reports<V: Inbound>(
+        h: &CsStateHandler<V>,
+        name: &str,
+        payload: serde_json::Value,
+    ) -> Vec<(i64, Scope, serde_json::Value)> {
+        let action = V::decode_call(name, payload).expect("action decodes");
+        let mut stops = Vec::new();
+        assert!(
+            V::respond(&h.state, &h.sender, &action, &mut stops)
+                .0
+                .is_ok(),
+            "{name} rejected"
+        );
+        stops
+            .into_iter()
+            .map(|r| {
+                assert_eq!(V::action_name(&r.stop), "TransactionEvent");
+                let payload = V::encode_action(&r.stop).expect("stop encodes");
+                (r.connector_id, r.scope, payload)
+            })
+            .collect()
+    }
+
+    /// The `sampledValue` the connector on `evse` reads now, decoded into `V`'s meter value type.
+    fn sampled<V: Inbound>(state: &RwLock<CsState>, evse: i64) -> serde_json::Value {
+        let meter_value = state
+            .read()
+            .connector_by_evse(evse)
+            .expect("connector exists")
+            .meter_value_json();
+        let event = V::decode_call(
+            "TransactionEvent",
+            json!({
+                "eventType": "Updated", "timestamp": "2026-01-01T00:00:00Z",
+                "triggerReason": "MeterValuePeriodic", "seqNo": 0,
+                "transactionInfo": { "transactionId": "x" }, "meterValue": meter_value,
+            }),
+        )
+        .expect("meter values decode");
+        V::encode_action(&event).expect("event encodes")["meterValue"][0]["sampledValue"].clone()
+    }
+
+    /// Assert the wire fields of the `Ended` event that ends the transaction of `evse`.
+    fn assert_ended(
+        payload: &serde_json::Value,
+        evse: i64,
+        (trigger, stopped): (&str, &str),
+        meter: &serde_json::Value,
+    ) {
+        assert_eq!(payload["eventType"], "Ended");
+        assert_eq!(payload["triggerReason"], trigger);
+        assert_eq!(payload["seqNo"], 3);
+        let info = &payload["transactionInfo"];
+        assert_eq!(info["transactionId"], format!("tx-{evse}"));
+        assert_eq!(info["stoppedReason"], stopped);
+        assert_eq!(info["chargingState"], "Idle");
+        assert_eq!(&payload["meterValue"][0]["sampledValue"], meter);
+        assert!(payload.get("idToken").is_none(), "{payload}");
+    }
+
+    #[test]
+    /// OC-R-206, OC-R-210, OC-R-213, OC-R-214, OC-R-217, OC-R-218 — a remote stop reports the
+    /// ended transaction with its ID, reasons, meter reading, `Idle` and no ID token.
+    fn ut_remote_stop_reports_ended() {
+        fn check<V: Inbound>() {
+            let h = handler_with::<V>(three_evses(&[1]));
+            let meter = sampled::<V>(&h.state, 1);
+            let stops = reports(
+                &h,
+                "RequestStopTransaction",
+                json!({ "transactionId": "tx-1" }),
+            );
+            assert_eq!(stops.len(), 1);
+            assert_eq!((stops[0].0, stops[0].1), (1, Scope::evse(1, None)));
+            assert_ended(&stops[0].2, 1, ("RemoteStop", "Remote"), &meter);
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    #[test]
+    /// OC-R-071, OC-R-072, OC-R-206, OC-R-211, OC-R-213, OC-R-214, OC-R-217, OC-R-218, OC-E-104 —
+    /// a reset of the whole station reports each live transaction with the meter reading from
+    /// before the reset, reports nothing for an idle connector and resets every connector.
+    fn ut_reset_reports_ended_per_transaction() {
+        fn check<V: Inbound>(request: serde_json::Value) {
+            let h = handler_with::<V>(three_evses(&[1, 2]));
+            let meters = [sampled::<V>(&h.state, 1), sampled::<V>(&h.state, 2)];
+            let stops = reports(&h, "Reset", request);
+            assert_eq!(stops.len(), 2);
+            for (i, evse) in [1, 2].into_iter().enumerate() {
+                assert_eq!((stops[i].0, stops[i].1), (evse, Scope::evse(evse, None)));
+                assert_ended(
+                    &stops[i].2,
+                    evse,
+                    ("ResetCommand", "ImmediateReset"),
+                    &meters[i],
+                );
+            }
+            for c in &h.state.read().connectors {
+                assert_eq!(c.status, "Available");
+                assert_eq!(c.session_energy, 0.0);
+                assert_eq!(c.transaction_id, None);
+                assert_eq!(c.limit, None);
+            }
+        }
+        for request in [
+            json!({ "type": "Immediate" }),
+            json!({ "type": "Immediate", "evseId": 0 }),
+        ] {
+            check::<V2_0_1>(request.clone());
+            check::<V2_1>(request);
+        }
+    }
+
+    #[test]
+    /// OC-R-071, OC-R-208 — a reset naming one EVSE leaves the other EVSEs as they are.
+    fn ut_reset_of_one_evse_leaves_the_others() {
+        fn check<V: Inbound>() {
+            let h = handler_with::<V>(three_evses(&[1, 2]));
+            let stops = reports(&h, "Reset", json!({ "type": "Immediate", "evseId": 1 }));
+            assert_eq!(stops.len(), 1);
+            assert_eq!(stops[0].0, 1);
+            let st = h.state.read();
+            let reset = st.connector_by_evse(1).unwrap();
+            assert_eq!(reset.status, "Available");
+            assert_eq!(reset.charging_state, ChargingState::Idle);
+            let other = st.connector_by_evse(2).unwrap();
+            assert_eq!(other.transaction_id.as_deref(), Some("tx-2"));
+            assert_eq!(other.status, "Occupied");
+            assert_eq!(other.session_energy, 1.5);
+            assert_eq!(other.charging_state, ChargingState::Charging);
+            assert_eq!(other.limit, Some(16.0));
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    #[test]
+    /// OC-E-103 — `OnIdle` and `ImmediateAndResume` end and report a transaction as `Immediate`
+    /// does.
+    fn ut_reset_type_does_not_matter() {
+        fn report<V: Inbound>(kind: &str) -> serde_json::Value {
+            let h = handler_with::<V>(three_evses(&[1]));
+            let mut stops = reports(&h, "Reset", json!({ "type": kind }));
+            assert_eq!(stops.len(), 1, "{kind}");
+            let mut payload = stops.remove(0).2;
+            payload["timestamp"].take();
+            payload["meterValue"][0]["timestamp"].take();
+            assert_eq!(h.state.read().connectors[0].transaction_id, None);
+            payload
+        }
+        assert_eq!(report::<V2_0_1>("OnIdle"), report::<V2_0_1>("Immediate"));
+        assert_eq!(report::<V2_1>("OnIdle"), report::<V2_1>("Immediate"));
+        assert_eq!(
+            report::<V2_1>("ImmediateAndResume"),
+            report::<V2_1>("Immediate")
+        );
+    }
+
+    #[test]
+    /// OC-E-102 — the stop report and its status use the connector that held the transaction, not
+    /// the EVSE's first one.
+    fn ut_stop_uses_the_connector_that_held_the_transaction() {
+        fn check<V: Inbound + ClientVersion<Cs = CsState>>() {
+            let mut s = CsState::default();
+            s.connectors.clear();
+            s.add_connector(1, 1);
+            s.add_connector(1, 2);
+            for c in &mut s.connectors {
+                c.charging_state = ChargingState::Charging;
+            }
+            s.connectors[1].transaction_id = Some("tx-1".to_string());
+            let h = handler_with::<V>(s);
+            let stops = reports(
+                &h,
+                "RequestStopTransaction",
+                json!({ "transactionId": "tx-1" }),
+            );
+            assert_eq!(stops.len(), 1);
+            assert_eq!(stops[0].0, 2);
+            assert_eq!(stops[0].2["transactionInfo"]["chargingState"], "Idle");
+            let st = h.state.read();
+            assert_eq!(st.connectors[0].charging_state, ChargingState::Charging);
+            let status = V::connector_status_payload(&st, stops[0].0).expect("connector exists");
+            assert_eq!(status["connectorId"], 2);
+        }
+        check::<V2_0_1>();
+        check::<V2_1>();
+    }
+
+    #[tokio::test]
+    /// OC-R-063 — a reset naming an unknown EVSE is rejected and changes and reports nothing.
+    async fn ut_reset_of_unknown_evse_changes_nothing() {
+        async fn check<V: Inbound + ClientVersion<Cs = CsState>>() {
+            let h = handler_with::<V>(three_evses(&[1, 2]));
+            let action = V::decode_call("Reset", json!({ "type": "Immediate", "evseId": 9 }))
+                .expect("action decodes");
+            let (answer, follow_up) = h.handle_call_with_follow_up(action).await;
+            assert_eq!(
+                answer.err().map(|e| e.code),
+                Some(CallErrorCode::PropertyConstraintViolation)
+            );
+            assert!(follow_up.is_none());
+            let st = h.state.read();
+            assert!(st.connector_by_evse(1).unwrap().transaction_id.is_some());
+            assert!(st.connector_by_evse(2).unwrap().transaction_id.is_some());
+        }
+        check::<V2_0_1>().await;
+        check::<V2_1>().await;
+    }
+
+    /// Start a recording CSMS and a client over `state`, send it `name`, and wait for `expected`
+    /// Calls from it. Returns the encoded answer and the Calls.
+    async fn calls_after<V: Inbound + ClientVersion<Cs = CsState>>(
+        version: crate::module::ocpp::config::session::OcppVersion,
+        state: CsState,
+        name: &str,
+        payload: serde_json::Value,
+        expected: usize,
+    ) -> (serde_json::Value, Vec<(String, serde_json::Value)>)
+    where
+        V::Action: Clone,
+    {
+        let calls = Calls::default();
+        let server = start_csms::<V>(calls.clone(), Fault::None).await;
+        let mut client = connected_client(&server, version, Arc::new(RwLock::new(state))).await;
+        let conn = wait_until(
+            "CS connection",
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(10),
+            || server.registry().connection_ids().first().copied(),
+        )
+        .await;
+        let action = V::decode_call(name, payload).expect("action decodes");
+        let response = server.call(conn, action).await.expect("call failed");
+        wait_until(
+            "the client's Calls",
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(10),
+            || (calls.lock().len() >= expected).then_some(()),
+        )
+        .await;
+        // Lets a surplus Call arrive before the assertions.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let seen = calls.lock().clone();
+        client.stop().await.expect("client stop");
+        server.terminate().await.expect("server terminate");
+        (V::encode_response(&response).expect("encodes"), seen)
+    }
+
+    fn assert_event(call: &(String, serde_json::Value), evse: i64, stopped: &str) {
+        assert_eq!(call.0, "TransactionEvent");
+        assert_eq!(call.1["eventType"], "Ended");
+        assert_eq!(
+            call.1["transactionInfo"]["transactionId"],
+            format!("tx-{evse}")
+        );
+        assert_eq!(call.1["transactionInfo"]["stoppedReason"], stopped);
+        assert_eq!(call.1["transactionInfo"]["chargingState"], "Idle");
+    }
+
+    fn assert_available(call: &(String, serde_json::Value), evse: i64) {
+        assert_eq!(call.0, "StatusNotification");
+        assert_eq!(call.1["evseId"], evse);
+        assert_eq!(call.1["connectorId"], evse);
+        assert_eq!(call.1["connectorStatus"], "Available");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-206, OC-R-210, OC-R-213, OC-R-215 — the CSMS receives the `Ended` event of a remote
+    /// stop, then the connector's `StatusNotification`.
+    async fn it_remote_stop_is_reported_to_the_csms() {
+        async fn check<V: Inbound + ClientVersion<Cs = CsState>>(
+            version: crate::module::ocpp::config::session::OcppVersion,
+        ) where
+            V::Action: Clone,
+        {
+            let (response, calls) = calls_after::<V>(
+                version,
+                three_evses(&[1]),
+                "RequestStopTransaction",
+                json!({ "transactionId": "tx-1" }),
+                2,
+            )
+            .await;
+            assert_eq!(response["status"], "Accepted");
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            assert_event(&calls[0], 1, "Remote");
+            assert_available(&calls[1], 1);
+        }
+        use crate::module::ocpp::config::session::OcppVersion;
+        check::<V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<V2_1>(OcppVersion::V2_1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-071, OC-R-206, OC-R-211, OC-R-213, OC-R-215 — a reset naming one EVSE reports that
+    /// EVSE's transaction only.
+    async fn it_reset_of_one_evse_is_reported_to_the_csms() {
+        async fn check<V: Inbound + ClientVersion<Cs = CsState>>(
+            version: crate::module::ocpp::config::session::OcppVersion,
+        ) where
+            V::Action: Clone,
+        {
+            let (_, calls) = calls_after::<V>(
+                version,
+                three_evses(&[1, 2]),
+                "Reset",
+                json!({ "type": "Immediate", "evseId": 2 }),
+                2,
+            )
+            .await;
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            assert_event(&calls[0], 2, "ImmediateReset");
+            assert_available(&calls[1], 2);
+        }
+        use crate::module::ocpp::config::session::OcppVersion;
+        check::<V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<V2_1>(OcppVersion::V2_1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-206, OC-R-211, OC-R-213, OC-R-215 — a reset reports each live transaction followed by
+    /// its connector's `StatusNotification`.
+    async fn it_reset_is_reported_per_transaction() {
+        async fn check<V: Inbound + ClientVersion<Cs = CsState>>(
+            version: crate::module::ocpp::config::session::OcppVersion,
+        ) where
+            V::Action: Clone,
+        {
+            let (_, calls) = calls_after::<V>(
+                version,
+                three_evses(&[1, 2]),
+                "Reset",
+                json!({ "type": "Immediate" }),
+                4,
+            )
+            .await;
+            assert_eq!(calls.len(), 4, "{calls:?}");
+            assert_event(&calls[0], 1, "ImmediateReset");
+            assert_available(&calls[1], 1);
+            assert_event(&calls[2], 2, "ImmediateReset");
+            assert_available(&calls[3], 2);
+        }
+        use crate::module::ocpp::config::session::OcppVersion;
+        check::<V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<V2_1>(OcppVersion::V2_1).await;
     }
 }
