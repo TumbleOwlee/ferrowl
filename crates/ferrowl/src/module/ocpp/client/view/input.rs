@@ -511,7 +511,7 @@ mod tests {
         for key in ["ConnectorId", "Rfid", "Status"] {
             let label = client_label(key);
             assert!(
-                c16.connector(1).unwrap().get_field(label).is_some(),
+                c16.conn_field(c16.connector(1).unwrap(), label).is_some(),
                 "{label}"
             );
             assert!(
