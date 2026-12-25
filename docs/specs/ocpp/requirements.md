@@ -394,7 +394,7 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-136** — A remote stop clears the transaction (OC-R-070), clears the transaction-scoped charging limit, returns the connector to available.
 
-**OC-R-071** — A reset returns every connector to available, clears its transaction, zeroes its session energy.
+**OC-R-071** — A reset returns every connector to available, clears its transaction, zeroes its session energy, limited to the named EVSE's connectors when a 2.x reset names an EVSE other than `0`.
 
 **OC-R-122** — Whenever a transaction-start message (`StartTransaction` or `TransactionEvent` `eventType=Started`) is transmitted, by RFID/operator action or accepted remote-start (OC-R-070), the same send also transmits a `StatusNotification` for that connector with its updated status: `ChargePointStatus::Charging` for 1.6, `ConnectorStatusEnumType::Occupied` for 2.0.1/2.1.
 
@@ -406,13 +406,31 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-205** — Clearing a 2.x connector's transaction by the stop shortcut, from the operator or a `C_OCPP` script, or by remote stop (OC-R-136) sets its charging state to `Idle`.
 
-**OC-R-206** — A 2.x `TransactionEvent` with `eventType=Ended` is built after OC-R-205 sets the charging state to `Idle`, so it carries `chargingState` `Idle`.
+**OC-R-206** — A 2.x `TransactionEvent` with `eventType=Ended` is built after OC-R-205 or OC-R-208 sets the charging state to `Idle`, so it carries `chargingState` `Idle`.
 
 **OC-R-207** — The 2.x `TransactionEvent` send dialog prefills `transactionInfo.chargingState` in its template with the current charging state (OC-R-198) of the connector selected in the view, or of the first connector when the charge-point level is selected.
 
-**OC-R-208** — A 2.x reset (OC-R-071) sets every connector's charging state to `Idle`.
+**OC-R-208** — A 2.x reset (OC-R-071) sets the charging state of every connector it resets to `Idle`.
 
 **OC-R-209** — A `C_OCPP` script's raw `TransactionEvent` for a 2.x connector carries that connector's current charging state (OC-R-198) as `transactionInfo.chargingState`.
+
+**OC-R-210** — A remote stop that ends a live transaction (OC-R-136) transmits the transaction-stop message with that transaction's ID: `StopTransaction` for 1.6, `TransactionEvent` with `eventType=Ended` for 2.0.1/2.1.
+
+**OC-R-211** — A reset (OC-R-071) transmits one transaction-stop message (OC-R-210), with the transaction's ID, for each live transaction it ends.
+
+**OC-R-212** — A 1.6 `StopTransaction` sent under OC-R-210 or OC-R-211 carries the reason `Remote` after a remote stop, `SoftReset` after a `Soft` reset and `HardReset` after a `Hard` reset.
+
+**OC-R-213** — A 2.x `TransactionEvent` `Ended` sent under OC-R-210 or OC-R-211 carries the stopped reason `Remote` after a remote stop and `ImmediateReset` after a reset.
+
+**OC-R-214** — A transaction-stop message sent under OC-R-210 or OC-R-211 carries the connector's meter reading from before the remote stop or reset changed any value, as `meterStop` in 1.6 and as `meterValue` with the samples of a `MeterValues` message in 2.x.
+
+**OC-R-215** — Whenever a transaction-stop message is transmitted, by the operator, a `C_OCPP` script, a remote stop (OC-R-210) or a reset (OC-R-211), a `StatusNotification` with the connector's current status follows it. This includes a 2.x `TransactionEvent` `Ended` written by hand.
+
+**OC-R-216** — The client answers the remote stop or reset Call before it transmits the resulting transaction-stop message (OC-R-210, OC-R-211).
+
+**OC-R-217** — A 2.x `TransactionEvent` `Ended` sent under OC-R-210 or OC-R-211 carries the trigger reason `RemoteStop` after a remote stop and `ResetCommand` after a reset.
+
+**OC-R-218** — A transaction-stop message sent under OC-R-210 or OC-R-211 carries no ID token, neither `idTag` in 1.6 nor `idToken` in 2.x.
 
 ---
 
