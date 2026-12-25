@@ -1,11 +1,12 @@
 //! OCPP 2.0.1 charging-station state, split by level. [`CsState`] holds the CS-wide data (boot
 //! identity, the variable store answering GetVariables / mutated by SetVariables, the latest CSMS
-//! reservation, the heartbeat cadence) plus a list of [`ConnectorState`]s. Each connector carries
+//! reservation, the registration) plus a list of [`ConnectorState`]s. Each connector carries
 //! its EVSE id, 2.0.1 status enum, charging state, metering, and a locally-minted string transaction (with a seq
 //! counter). Shared (behind `parking_lot::RwLock`) between view, inbound handler, and Lua sim.
 
 use crate::module::ocpp::client::backend::rfc3339_now;
 pub use crate::module::ocpp::client::config::ConfigKey;
+use crate::module::ocpp::client::registration::Registration;
 
 /// The OCPP 2.x `ChargingStateEnumType`, held per connector and reported in every client-built
 /// `TransactionEvent`. Shared by 2.0.1 and 2.1.
@@ -423,8 +424,7 @@ pub struct CsState {
     pub reservation_id: Option<i64>,
     /// Variable store (component-agnostic name/value), answers GetVariables.
     pub config: Vec<ConfigKey>,
-    /// Heartbeat cadence (seconds) the CSMS returned in its last BootNotification response.
-    pub heartbeat_interval_secs: Option<u64>,
+    pub registration: Registration,
     pub connectors: Vec<ConnectorState>,
 }
 
@@ -464,7 +464,7 @@ impl Default for CsState {
                 ),
                 var("ChargeProfileMaxStackLevel", "10", false),
             ],
-            heartbeat_interval_secs: None,
+            registration: Registration::default(),
             connectors: vec![ConnectorState::new(1, 1)],
         }
     }
@@ -510,7 +510,8 @@ impl CsState {
         true
     }
 
-    /// Rows for the CS-level state table (boot identity + the latest reservation).
+    /// Rows for the CS-level state table (boot identity, the latest reservation and the
+    /// registration status).
     pub fn cs_rows(&self) -> Vec<NvRow> {
         let nv = |name: &str, value: String| NvRow {
             name: name.to_string(),
@@ -533,6 +534,7 @@ impl CsState {
                 self.reservation_id
                     .map_or_else(|| "—".to_string(), |id| id.to_string()),
             ),
+            nv("Registration Status", self.registration.label().to_string()),
         ]
     }
 
@@ -549,6 +551,7 @@ impl CsState {
                 Some(id) => Vt::Int(id as i128),
                 None => Vt::Nil,
             },
+            "Registration Status" => Vt::String(self.registration.label().to_string()),
             _ => return None,
         })
     }

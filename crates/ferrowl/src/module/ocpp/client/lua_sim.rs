@@ -462,8 +462,10 @@ pub(crate) fn sleep_responsive(interval: Duration, stop: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::module::ocpp::client::registration::{BootAnswer, RegistrationStatus};
     use crate::module::ocpp::client::v1_6::state::CsState as Cs16;
     use crate::module::ocpp::client::v2_0_1::state::CsState as Cs201;
+    use crate::module::ocpp::client::view::ClientState;
 
     #[test]
     fn ut_v16_actions_partition_disjoint_and_covers() {
@@ -581,6 +583,65 @@ mod tests {
         assert_eq!(item.0, Scope::connector(2));
         assert_eq!(item.1, "MeterValues");
         assert_eq!(item.2, serde_json::json!({ "power": 11.0 }));
+    }
+
+    fn accept<S: ClientState>(s: &mut S) {
+        s.registration_mut().connected();
+        let connection = s.registration().connection();
+        s.registration_mut().answered(
+            connection,
+            BootAnswer {
+                status: RegistrationStatus::Accepted,
+                interval_secs: None,
+            },
+        );
+    }
+
+    fn text<S: ClientFields + 'static>(handle: &ClientCsHandle<S>) -> Option<String> {
+        match handle.read("Registration Status".into()) {
+            Ok(ValueType::String(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    #[test]
+    /// OC-R-215, SC-R-085 — a script reads the registration status under the view's label.
+    fn ut_registration_status_is_readable_by_label() {
+        fn check<S: ClientState>() {
+            let state = Arc::new(RwLock::new(S::default()));
+            let handle = ClientCsHandle::new(state.clone(), queue(), StatusCell::default());
+            assert_eq!(text(&handle).as_deref(), Some("None"));
+            accept(&mut *state.write());
+            assert_eq!(text(&handle).as_deref(), Some("Accepted"));
+            let rows = state.read().cs_state_rows();
+            let row = rows.iter().find(|r| r.name == "Registration Status");
+            assert_eq!(row.map(|r| r.value.as_str()), Some("Accepted"));
+        }
+        check::<Cs201>();
+        check::<Cs16>();
+    }
+
+    #[test]
+    /// OC-E-104 — a script cannot set the registration status.
+    fn ut_registration_status_is_not_settable() {
+        fn check<S: ClientState>() {
+            let state = Arc::new(RwLock::new(S::default()));
+            let handle = ClientCsHandle::new(state, queue(), StatusCell::default());
+            let err = handle
+                .write(
+                    "Registration Status".into(),
+                    ValueType::String("Accepted".into()),
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("cannot set CS field 'Registration Status'"),
+                "got: {err}"
+            );
+            assert_eq!(text(&handle).as_deref(), Some("None"));
+        }
+        check::<Cs201>();
+        check::<Cs16>();
     }
 
     #[test]

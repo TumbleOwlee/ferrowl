@@ -128,15 +128,19 @@ impl<V: Inbound> CsActionHandler<V> for CsStateHandler<V> {
 
     fn on_connected(&self) -> impl Future<Output = ()> + Send {
         let online = self.online.clone();
+        let state = self.state.clone();
         async move {
+            state.write().registration.connected();
             online.store(true, Ordering::Relaxed);
         }
     }
 
     fn on_disconnected(&self) -> impl Future<Output = ()> + Send {
         let online = self.online.clone();
+        let state = self.state.clone();
         async move {
             online.store(false, Ordering::Relaxed);
+            state.write().registration.disconnected();
         }
     }
 }

@@ -29,12 +29,6 @@ pub const TICKS_PER_SEC: u32 = 10;
 /// response (or when it sends `0`).
 pub const DEFAULT_HEARTBEAT_SECS: u64 = 30;
 
-/// Extract the heartbeat cadence from a BootNotification response. The CSMS dictates the interval;
-/// an absent or zero value yields `None`, so the caller falls back to [`DEFAULT_HEARTBEAT_SECS`].
-pub fn boot_interval(response: &Value) -> Option<u64> {
-    response["interval"].as_u64().filter(|&i| i > 0)
-}
-
 /// Direction of a recorded OCPP message relative to this charging station.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dir {
@@ -962,23 +956,6 @@ mod tests {
         );
 
         let _ = backend.stop().await;
-    }
-
-    #[test]
-    /// OC-R-060 — the CS heartbeat cadence uses the interval the CSMS returned in its BootNotification response.
-    fn boot_interval_prefers_csms_value() {
-        let resp =
-            json!({ "currentTime": "2026-01-01T00:00:00Z", "interval": 120, "status": "Accepted" });
-        assert_eq!(boot_interval(&resp), Some(120));
-    }
-
-    #[test]
-    /// OC-R-060 — the heartbeat cadence falls back to 30 s when the CSMS interval is absent or zero.
-    fn boot_interval_falls_back_on_zero_or_absent() {
-        // Zero is treated as "unset" so the caller uses DEFAULT_HEARTBEAT_SECS.
-        assert_eq!(boot_interval(&json!({ "interval": 0 })), None);
-        // Missing field.
-        assert_eq!(boot_interval(&json!({ "status": "Accepted" })), None);
     }
 
     /// No-op log sink for the loopback test below (mirrors `ferrowl-ocpp/tests/ws_loopback_v16.rs`).

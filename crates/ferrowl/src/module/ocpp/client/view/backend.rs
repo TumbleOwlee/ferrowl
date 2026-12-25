@@ -7,6 +7,7 @@ use crate::module::ocpp::client::backend::{DEFAULT_HEARTBEAT_SECS, TICKS_PER_SEC
 use crate::module::ocpp::client::lua_sim::{
     ClientFields, merge_overrides, run_client_script_once, run_client_sim,
 };
+use crate::module::ocpp::client::registration::BootAnswer;
 use crate::module::ocpp::config::device::{ConfigKeyDef, OcppDeviceConfig};
 use crate::module::ocpp::config::session::OcppRole;
 use crate::module::ocpp::lock::{HasState, with_state, with_state_mut};
@@ -267,6 +268,8 @@ impl<V: ClientVersion> ClientView<V> {
         let state = self.state.clone();
         let log = self.log.clone();
         let name = name.to_string();
+        let boot_connection = (name == "BootNotification")
+            .then(|| self.with_state(|s| s.registration().connection()));
         let started_tx = (name == "TransactionEvent"
             && payload.get("eventType").and_then(|v| v.as_str()) == Some("Started"))
         .then(|| {
@@ -287,6 +290,13 @@ impl<V: ClientVersion> ClientView<V> {
                         with_state_mut(&state, |s| {
                             V::apply_post_send(s, &name, scope, started_tx.as_deref(), &response);
                         });
+                        if let Some(connection) = boot_connection
+                            && let Some(answer) = BootAnswer::from_response(&response)
+                        {
+                            with_state_mut(&state, |s| {
+                                s.registration_mut().answered(connection, answer)
+                            });
+                        }
                         if is_tx_start {
                             let _ = crate::module::ocpp::client::backend::send_status_notification(
                                 sender, &state, scope,
@@ -535,7 +545,7 @@ impl<V: ClientVersion> ClientView<V> {
             // Auto-Heartbeat (CS-level) at the BootNotification-supplied cadence while connected.
             if online {
                 let interval_secs = self
-                    .with_state(super::ClientState::heartbeat_interval_secs)
+                    .with_state(|s| s.registration().heartbeat_secs())
                     .unwrap_or(DEFAULT_HEARTBEAT_SECS)
                     .max(1);
                 self.runtime.heartbeat_tick = self.runtime.heartbeat_tick.wrapping_add(1);
@@ -2312,5 +2322,266 @@ mod tests {
                 Some(ferrowl_lua::module::ValueType::String(c)) if c == "SuspendedEV"
             ));
         });
+    }
+
+    enum BootReply {
+        Answer(serde_json::Value),
+    }
+
+    /// Records every Call and answers boots from `boots`, then with `Accepted` and interval 300.
+    #[derive(Clone, Default)]
+    struct BootCsms {
+        calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+        boots: Arc<Mutex<std::collections::VecDeque<BootReply>>>,
+    }
+
+    fn boot_body(status: &str, interval: u64) -> serde_json::Value {
+        serde_json::json!({
+            "currentTime": "2026-01-01T00:00:00Z",
+            "interval": interval,
+            "status": status,
+        })
+    }
+
+    impl<V: ferrowl_ocpp::Version> CsmsActionHandler<V> for BootCsms {
+        async fn handle_call(
+            &self,
+            _conn: csms::ConnectionId,
+            action: V::Action,
+        ) -> Result<V::Response, ferrowl_ocpp::CallError> {
+            let name = V::action_name(&action);
+            let payload = V::encode_action(&action).expect("action encodes");
+            self.calls.lock().push((name.to_string(), payload));
+            let body = match name {
+                "BootNotification" => match self.boots.lock().pop_front() {
+                    Some(BootReply::Answer(body)) => body,
+                    None => boot_body("Accepted", 300),
+                },
+                "Heartbeat" => serde_json::json!({ "currentTime": "2026-01-01T00:00:00Z" }),
+                "StatusNotification" | "MeterValues" | "TransactionEvent" => serde_json::json!({}),
+                _ => {
+                    return Err(ferrowl_ocpp::CallError::new(
+                        ferrowl_ocpp::CallErrorCode::NotImplemented,
+                        "unsupported",
+                    ));
+                }
+            };
+            Ok(V::decode_result(&action, body).expect("answer decodes"))
+        }
+    }
+
+    async fn boot_server<V: ferrowl_ocpp::Version>(
+        csms: BootCsms,
+        port: u16,
+    ) -> (csms::Server<V>, u16)
+    where
+        V::Action: Clone,
+    {
+        let server = csms::ServerBuilder::<V>::new(
+            csms::Config {
+                host: "127.0.0.1".to_owned(),
+                port,
+                timeout_ms: 2000,
+                reconnect: true,
+                basic_auth: None,
+                tls: Default::default(),
+            },
+            ferrowl_ocpp::new_self_signed_cache(),
+        )
+        .spawn(csms, sink())
+        .await
+        .expect("server failed to bind");
+        let addr = wait_until(
+            "CSMS listener bind",
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(10),
+            || server.local_addr(),
+        )
+        .await;
+        (server, addr.port())
+    }
+
+    async fn connect<V: ClientVersion>(v: &mut ClientView<V>) {
+        let handler = v.make_handler();
+        v.backend
+            .start(&v.spec, &v.device, &v.log, handler)
+            .await
+            .expect("start");
+        wait_until(
+            "client comes online",
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(10),
+            || v.backend.is_online().then_some(()),
+        )
+        .await;
+    }
+
+    fn count_calls(csms: &BootCsms, name: &str) -> usize {
+        csms.calls.lock().iter().filter(|(n, _)| n == name).count()
+    }
+
+    fn registration_label<V: ClientVersion>(v: &ClientView<V>) -> &'static str {
+        v.with_state(|s| s.registration().label())
+    }
+
+    async fn wait_label<V: ClientVersion>(v: &ClientView<V>, label: &'static str) {
+        wait_until(
+            label,
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(10),
+            || (registration_label(v) == label).then_some(()),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-214, OC-R-218 — a script's and an operator's boot answer set the registration status,
+    /// which is `None` before the first answer and after the connection is gone.
+    async fn ut_manual_boot_answer_updates_registration() {
+        async fn check<V: ClientVersion>(version: OcppVersion)
+        where
+            V::Action: Clone,
+        {
+            let csms = BootCsms::default();
+            csms.boots.lock().extend([
+                BootReply::Answer(boot_body("Rejected", 300)),
+                BootReply::Answer(boot_body("Accepted", 300)),
+            ]);
+            let (_server, port) = boot_server::<V>(csms.clone(), 0).await;
+            let mut v = client_view::<V>(version, port);
+            connect(&mut v).await;
+            assert_eq!(registration_label(&v), "None");
+
+            v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}));
+            wait_label(&v, "Rejected").await;
+
+            let payload = v.state_payload("BootNotification", Scope::CS);
+            v.deferred.send = Some(("BootNotification".into(), payload, Scope::CS));
+            ModuleView::refresh(&mut v).await;
+            wait_label(&v, "Accepted").await;
+
+            v.backend.stop().await.expect("stop");
+            wait_label(&v, "None").await;
+        }
+        check::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6).await;
+        check::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-214, OC-R-060 — a boot sent while the dial is in flight goes out on the connection
+    /// that follows, and its answer sets the registration status and the cadence.
+    async fn ut_boot_sent_during_the_dial_is_answered() {
+        let csms = BootCsms::default();
+        let (_server, port) = boot_server::<ferrowl_ocpp::V1_6>(csms.clone(), 0).await;
+        // Holds the websocket handshake back, so the dial stays in flight.
+        let proxy = reserve_tcp_port().into_listener();
+        proxy.set_nonblocking(true).expect("nonblocking");
+        let proxy = tokio::net::TcpListener::from_std(proxy).expect("proxy listens");
+        let proxy_port = proxy.local_addr().expect("bound").port();
+        let mut v = client_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, proxy_port);
+        let handler = v.make_handler();
+        v.backend
+            .start(&v.spec, &v.device, &v.log, handler)
+            .await
+            .expect("start");
+        let (mut client, _) = proxy.accept().await.expect("client dials");
+
+        v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}));
+        // Lets the spawned send park its Call before the dial ends.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!v.backend.is_online());
+        tokio::spawn(async move {
+            let mut server = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("CSMS reachable");
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+        });
+
+        wait_label(&v, "Accepted").await;
+        assert_eq!(
+            v.with_state(|s| s.registration().heartbeat_secs()),
+            Some(300)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-E-078, OC-R-060 — an `Accepted` answer with interval 0 sends Heartbeat every 30 s.
+    async fn it_accepted_zero_interval_gives_a_30_s_heartbeat() {
+        use crate::module::ocpp::client::registration::RegistrationStatus;
+        let csms = BootCsms::default();
+        let (_server, port) = boot_server::<ferrowl_ocpp::V1_6>(csms.clone(), 0).await;
+        let mut v = client_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, port);
+        connect(&mut v).await;
+        v.with_state_mut(|s| {
+            let connection = s.registration().connection();
+            s.registration_mut().answered(
+                connection,
+                BootAnswer {
+                    status: RegistrationStatus::Accepted,
+                    interval_secs: Some(1),
+                },
+            );
+            let zero = BootAnswer::from_response(&boot_body("Accepted", 0)).expect("answer");
+            s.registration_mut().answered(connection, zero);
+        });
+
+        for _ in 0..299 {
+            ModuleView::refresh(&mut v).await;
+        }
+        // Still counting: no tick so far reached the cadence and sent a Heartbeat.
+        assert_eq!(v.runtime.heartbeat_tick, 299);
+        ModuleView::refresh(&mut v).await;
+        assert_eq!(v.runtime.heartbeat_tick, 0);
+        wait_until(
+            "the Heartbeat",
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(10),
+            || (count_calls(&csms, "Heartbeat") == 1).then_some(()),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-215 — a running script reads the value the client view shows.
+    async fn it_script_reads_registration_status() {
+        use crate::module::ocpp::client::registration::RegistrationStatus;
+        let mut v = scripted_client_view::<ferrowl_ocpp::V1_6>(
+            OcppVersion::V1_6,
+            0,
+            r#"C_Log:Info("reg=" .. C_OCPP:Get("Registration Status"))"#,
+        );
+        async fn wait_line(log: &crate::module::view::SharedLog, want: &'static str) {
+            wait_until_async(
+                want,
+                std::time::Duration::from_millis(20),
+                std::time::Duration::from_secs(15),
+                async || {
+                    script_lines(log)
+                        .await
+                        .iter()
+                        .any(|l| l.contains(want))
+                        .then_some(())
+                },
+            )
+            .await;
+        }
+        wait_line(&v.script_log, "reg=None").await;
+        v.with_state_mut(|s| {
+            s.registration_mut().connected();
+            let connection = s.registration().connection();
+            s.registration_mut().answered(
+                connection,
+                BootAnswer {
+                    status: RegistrationStatus::Accepted,
+                    interval_secs: None,
+                },
+            );
+        });
+        wait_line(&v.script_log, "reg=Accepted").await;
+        let rows = v.with_state(|s| s.cs_state_rows());
+        let row = rows.iter().find(|r| r.name == "Registration Status");
+        assert_eq!(row.map(|r| r.value.as_str()), Some("Accepted"));
+        v.stop_sim();
     }
 }
