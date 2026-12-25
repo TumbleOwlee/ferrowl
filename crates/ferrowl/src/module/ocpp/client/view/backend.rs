@@ -3632,15 +3632,16 @@ mod tests {
         v.backend.stop().await.expect("cleanup stop");
     }
 
-    /// OC-R-248 — a `:stop` or `:restart` typed while an edit is pending discards the profiles.
+    /// OC-R-243, OC-R-248 — a `:stop` or `:restart` typed while an edit is pending discards the
+    /// profiles, a `:start` keeps them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ut_stop_or_restart_during_pending_edit_discards_profiles() {
-        for command in ["stop", "restart"] {
+        for (command, kept) in [("stop", false), ("restart", false), ("start", true)] {
             let mut p = pending_apply(|_| {}).await;
             install_default_limit(&p.v);
             p.v.handle_command(command).await;
             settle_view(&mut p.v).await;
-            assert!(!has_default_limit(&p.v), "{command}");
+            assert_eq!(has_default_limit(&p.v), kept, "{command}");
             p.v.backend.stop().await.expect("cleanup stop");
         }
     }

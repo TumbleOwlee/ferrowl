@@ -1734,7 +1734,7 @@ mod tests {
         s.profiles.install(default.clone());
         let h = handler_with(s);
         reports(&h, "Reset", json!({ "type": "Hard" }));
-        let mut expected = crate::module::ocpp::client::charging::ProfileStore::default();
+        let mut expected = ProfileStore::default();
         expected.install(default);
         assert_eq!(h.state.read().profiles, expected);
     }
