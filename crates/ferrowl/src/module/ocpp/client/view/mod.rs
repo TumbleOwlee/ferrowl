@@ -190,6 +190,10 @@ pub trait ClientVersion: Version + Sized + 'static {
     /// Build the request payload for a state-driven action from state and `scope`.
     fn state_payload(s: &Self::Cs, name: &str, scope: Scope) -> serde_json::Value;
 
+    /// The `StatusNotification` payload for the connector with this ID. `None` when no connector
+    /// has it any more.
+    fn connector_status_payload(s: &Self::Cs, connector_id: i64) -> Option<serde_json::Value>;
+
     /// Build a `TransactionEvent(Started)` for `scope`, minting a tx id (2.0.1 only).
     fn start_event(_s: &mut Self::Cs, _scope: Scope) -> serde_json::Value {
         serde_json::json!({})

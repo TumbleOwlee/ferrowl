@@ -371,3 +371,10 @@ A client does **not** connect on creation — `:start` required. A server binds 
 | Item | Shape | Req |
 |---|---|---|
 | Module log callback | receives `(Level, String)` per line; `Level` is the crate's own `ferrowl_ocpp::Level`, with exactly the variants `Info`, `Warning`, `Error` | OC-R-180 |
+
+## Inbound Call follow-up
+
+| Item | Shape | Req |
+|---|---|---|
+| `CsActionHandler::handle_call_with_follow_up` | provided method that returns the answer and an optional `FollowUp`. The default returns the answer of `handle_call` and no follow-up | OC-R-216 |
+| `FollowUp` | boxed `Send` future without a result. It runs after the answer is queued for sending and is dropped on teardown | OC-R-216, OC-E-105 |

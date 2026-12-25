@@ -161,6 +161,16 @@ impl ConnectorState {
         n
     }
 
+    /// Clears `transaction_id`, `limit` and `tx_confirmed`, sets `status` to `Available` and
+    /// `charging_state` to `Idle`.
+    pub fn end_tx(&mut self) -> Option<String> {
+        self.limit = None;
+        self.tx_confirmed = false;
+        self.status = "Available".to_string();
+        self.charging_state = ChargingState::Idle;
+        self.transaction_id.take()
+    }
+
     pub fn rows(&self) -> Vec<NvRow> {
         let nv = |name: &str, unit: &str, value: String| NvRow {
             name: name.to_string(),
@@ -736,5 +746,37 @@ mod tests {
         ] {
             assert!(c.get_field(name).is_none(), "{name}");
         }
+    }
+
+    #[test]
+    /// OC-R-072 — ending a transaction clears the transaction state and its limit, and keeps the
+    /// other limits, the metering and the sequence number.
+    fn ut_end_tx_clears_transaction_state() {
+        let mut c = ConnectorState::new(1, 1);
+        c.transaction_id = Some("tx-1".to_string());
+        c.tx_confirmed = true;
+        c.status = "Occupied".to_string();
+        c.charging_state = ChargingState::Charging;
+        c.limit = Some(16.0);
+        c.default_limit = Some(10.0);
+        c.max_limit = Some(32.0);
+        c.external_limit = Some(20.0);
+        c.total_energy = 12.5;
+        c.session_energy = 1.5;
+        c.seq_no = 3;
+
+        assert_eq!(c.end_tx().as_deref(), Some("tx-1"));
+        assert_eq!(c.transaction_id, None);
+        assert!(!c.tx_confirmed);
+        assert_eq!(c.status, "Available");
+        assert_eq!(c.charging_state, ChargingState::Idle);
+        assert_eq!(c.limit, None);
+        assert_eq!(c.default_limit, Some(10.0));
+        assert_eq!(c.max_limit, Some(32.0));
+        assert_eq!(c.external_limit, Some(20.0));
+        assert_eq!(c.total_energy, 12.5);
+        assert_eq!(c.session_energy, 1.5);
+        assert_eq!(c.seq_no, 3);
+        assert_eq!(c.end_tx(), None);
     }
 }

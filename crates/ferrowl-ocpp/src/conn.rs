@@ -23,6 +23,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::action::Version;
 use crate::correlation::PendingCalls;
+use crate::cs::FollowUp;
 use crate::error::{CallError, Error};
 use crate::log::LogFn;
 use crate::ocppj::{CallErrorCode, OcppJMessage, UniqueId, codec};
@@ -36,7 +37,7 @@ pub(crate) trait InboundDispatch<V: Version>: Send + Sync + 'static {
     fn handle(
         &self,
         action: V::Action,
-    ) -> impl Future<Output = Result<V::Response, CallError>> + Send;
+    ) -> impl Future<Output = (Result<V::Response, CallError>, Option<FollowUp>)> + Send;
 }
 
 /// Handle the role-specific command loop uses to push outbound Calls onto the connection.
@@ -216,8 +217,8 @@ impl<V: Version> Connection<V> {
         // runs, leaking that handler's `out_tx` clone and hanging the writer below anyway.
         let _ = self.reader.await;
         // OC-R-121: abort every still-running inbound Call handler task rather than await it. A
-        // handler aborted this way never reaches its `out_tx.send(reply)` line, so it never
-        // sends a reply.
+        // Call not yet answered at that point never gets a reply. A task already running its
+        // follow-up has queued its reply and loses only the rest of the follow-up (OC-E-105).
         self.handlers.abort_all();
         self.outbound.pending.fail_all(&CallError::new(
             CallErrorCode::GenericError,
@@ -302,8 +303,13 @@ async fn reader_task<V, St, D, Stat>(
                 let dispatch = dispatch.clone();
                 let out_tx = out_tx.clone();
                 let handle = tokio::spawn(async move {
-                    let reply = dispatch_call::<V, D>(&dispatch, id, action, payload).await;
-                    let _ = out_tx.send(reply).await;
+                    let (reply, follow_up) =
+                        dispatch_call::<V, D>(&dispatch, id, action, payload).await;
+                    if out_tx.send(reply).await.is_ok()
+                        && let Some(follow_up) = follow_up
+                    {
+                        follow_up.await;
+                    }
                 });
                 handlers.track(handle);
             }
@@ -334,7 +340,7 @@ async fn dispatch_call<V, D>(
     id: UniqueId,
     action_name: String,
     payload: serde_json::Value,
-) -> OcppJMessage
+) -> (OcppJMessage, Option<FollowUp>)
 where
     V: Version,
     D: InboundDispatch<V>,
@@ -348,21 +354,21 @@ where
 
     let action = match V::decode_call(&action_name, payload) {
         Ok(action) => action,
-        Err(e) => return into_error(id, e.into()),
+        Err(e) => return (into_error(id, e.into()), None),
     };
     if let Err(ve) = V::validate(&action) {
-        return into_error(
-            id,
-            CallError::new(CallErrorCode::FormationViolation, ve.to_string()),
-        );
+        let err = CallError::new(CallErrorCode::FormationViolation, ve.to_string());
+        return (into_error(id, err), None);
     }
-    match dispatch.handle(action).await {
+    let (answer, follow_up) = dispatch.handle(action).await;
+    let reply = match answer {
         Ok(response) => match V::encode_response(&response) {
             Ok(payload) => OcppJMessage::CallResult { id, payload },
             Err(e) => into_error(id, e.into()),
         },
         Err(call_err) => into_error(id, call_err),
-    }
+    };
+    (reply, follow_up)
 }
 
 #[cfg(test)]
@@ -429,7 +435,10 @@ mod tests {
     struct NoopDispatch;
 
     impl InboundDispatch<crate::V1_6> for NoopDispatch {
-        async fn handle(&self, _action: crate::Action16) -> Result<crate::Response16, CallError> {
+        async fn handle(
+            &self,
+            _action: crate::Action16,
+        ) -> (Result<crate::Response16, CallError>, Option<FollowUp>) {
             unreachable!("no Call frame is scripted in this test")
         }
     }
