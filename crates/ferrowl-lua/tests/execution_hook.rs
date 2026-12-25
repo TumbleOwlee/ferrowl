@@ -5,7 +5,7 @@
 // Integration-test crate: an unwrap that fails is the test failing, same as an assertion.
 #![allow(clippy::unwrap_used)]
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -269,19 +269,37 @@ fn it_call_with_run_past_the_cap_is_aborted() {
 }
 
 #[test]
-/// SC-R-048 — a script holding 16 MiB while the execution hook fires runs to completion.
+/// SC-R-048 — 16 MiB retained in globals while the execution hook fires stops no script.
 fn it_large_allocation_is_not_stopped_by_a_memory_ceiling() {
+    let stop = Arc::new(AtomicBool::new(false));
+    // The memory grows over several executions, each with its own cap origin, so that none
+    // comes near the cap. Each loop runs past 1,000 instructions, so the hook fires.
     let mut ctx = ContextBuilder::<String>::default()
         .with_stdlib()
+        .with_stop_flag(stop.clone())
         .with_script(
-            "big".to_string(),
-            // The loop runs past 1,000 instructions, so the hook fires while `s` is held.
-            "local s = string.rep('x', 16 * 1024 * 1024) \
+            "grow".to_string(),
+            "held = held or {} \
+             held[#held + 1] = string.rep('x', 1024 * 1024) \
+             for _ = 1, 2000 do end",
+        )
+        .with_script(
+            "check".to_string(),
+            "local total = 0 \
+             for _, s in ipairs(held) do total = total + #s end \
              for _ = 1, 2000 do end \
-             assert(#s == 16 * 1024 * 1024)",
+             assert(total == 16 * 1024 * 1024)",
         )
         .build()
         .expect("context build failed");
 
-    ctx.call(&"big".to_string()).expect("allocation refused");
+    for _ in 0..16 {
+        ctx.call(&"grow".to_string()).expect("allocation refused");
+    }
+    ctx.call(&"check".to_string()).expect("memory not retained");
+
+    // Only the hook reads the stop flag: this error shows that it fires with the memory held.
+    stop.store(true, Ordering::Relaxed);
+    let err = ctx.call(&"check".to_string()).unwrap_err();
+    assert!(err.to_string().contains("stop"), "got: {err}");
 }
