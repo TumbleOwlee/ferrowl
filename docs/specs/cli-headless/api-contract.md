@@ -65,7 +65,7 @@ ferrowl run [--session FILE]... [--module KEY=VAL,...]... [--ocpp KEY=VAL,...]..
 | `--exit-on-error` | (flag) | off | no | exit 3 (after stopping all modules) when a drained line has level Error | CL-R-015, CL-R-031 |
 
 - `--device` **not** available on `run`; use `--module` (CL-R-047).
-- `--exit-on-error` exists **only** on `run` (CL-R-015).
+- `--exit-on-error` exists **only** on `run` and `bridge` (CL-R-015).
 
 ---
 
@@ -152,6 +152,6 @@ Example:
 
 ## Headless output format
 
-- **stdout** carries the drained log stream, one line per entry: `[<timestamp>] <source> | <message>`. `<source>` = module's deduped name, or `session` for session-sim lines (CL-R-040).
+- **stdout** carries the drained log stream, one line per entry: `[<timestamp>] <source> | <message>`. `<source>` = module's deduped name, `<name>/script` for a line from that module's script log, or `session` for session-sim lines (CL-R-040, CL-R-048).
 - **stderr** carries setup/fatal diagnostics (`Error:`/`error:`, the TUI's module-skip warnings) and the per-module teardown lines `Stopped '<name>'` / `Error: failed to stop '<name>': <detail>` / `Error: timed out stopping '<name>'` (CL-R-056, CL-R-057, CL-R-058, CL-R-059), so stdout stays parseable (CL-R-042).
 - With `--log-file FILE`, every stdout line is also appended to `FILE` (create-and-append) (CL-R-041).

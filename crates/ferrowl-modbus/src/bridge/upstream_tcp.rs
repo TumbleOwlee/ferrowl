@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 pub(crate) async fn run<S, F, L>(
     config: &Config,
     service: BridgeService<S, F, L>,
-    log: L,
+    upstream_log: L,
 ) -> Result<JoinHandle<Result<(), Error>>, Error>
 where
     S: ClientTransport<F> + Send + Sync + 'static,
@@ -26,7 +26,7 @@ where
     L: LogFn + Clone + Send + Sync + 'static,
     BridgeService<S, F, L>: Service,
 {
-    run_framed::<rust_modbus::Tcp, S, F, L>(config, service, log).await
+    run_framed::<rust_modbus::Tcp, S, F, L>(config, service, upstream_log).await
 }
 
 /// Bind the configured upstream TCP address (BR-R-005 — upstream acts as an ordinary server)
@@ -38,7 +38,7 @@ where
 pub(crate) async fn run_framed<UF, S, F, L>(
     config: &Config,
     service: BridgeService<S, F, L>,
-    log: L,
+    upstream_log: L,
 ) -> Result<JoinHandle<Result<(), Error>>, Error>
 where
     UF: ServerFraming + Send + Sync + 'static,
@@ -70,13 +70,14 @@ where
         },
         Some((tls_config, used_fallback)) => {
             if used_fallback {
-                log.invoke(
-                    Level::Info,
-                    "No cert_file/key_file/self_signed configured for this TLS server; \
+                upstream_log
+                    .invoke(
+                        Level::Info,
+                        "No cert_file/key_file/self_signed configured for this TLS server; \
                      falling back to an ephemeral self-signed certificate."
-                        .to_string(),
-                )
-                .await;
+                            .to_string(),
+                    )
+                    .await;
             }
             match TlsListener::bind(addr, tls_config).await {
                 Ok(listener) => Ok(tokio::task::spawn(async move {
@@ -142,7 +143,7 @@ mod tests {
 
         let downstream_port = reserve_tcp_port().release();
         let downstream = spawn_tcp_downstream(config(downstream_port), sink());
-        let service = BridgeService::new(downstream.into_handle(), None, sink());
+        let service = BridgeService::new(downstream.into_handle(), None, sink(), sink());
 
         let res = run(&config(port), service, sink()).await;
         assert!(res.is_err());
@@ -188,7 +189,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let upstream_port = reserve_tcp_port().release();
-        let service = BridgeService::new(downstream.into_handle(), None, sink());
+        let service = BridgeService::new(downstream.into_handle(), None, sink(), sink());
         let _upstream = run(&config(upstream_port), service, sink())
             .await
             .expect("upstream failed to start");

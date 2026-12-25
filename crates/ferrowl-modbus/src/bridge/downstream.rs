@@ -7,8 +7,7 @@ use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
 
-/// Log-line prefix for a genuine bridge failure (BR-R-013's "`[bridge]`-sourced error
-/// line", mirroring headless run's `[sim]`).
+/// Log-line prefix of the bridge's error lines (BR-R-013, BR-R-035).
 pub const ERROR_PREFIX: &str = "[bridge]";
 
 /// Owns one downstream connection (BR-R-006) and answers forwarded requests (BR-R-007)

@@ -4,7 +4,7 @@
 //! `--downstream` missing or malformed, or the bridge failed to start (upstream bind/listen/
 //! serial-open failure, BR-R-013) or the relay ended on an upstream error after a
 //! `[bridge] upstream ended` line (BR-R-035, BR-R-036), `3` `--exit-on-error` was set and either
-//! a drained log line was `[bridge]`-prefixed and Error-level (BR-R-026), or the relay ended on an
+//! the bridge itself logged an Error-level line (BR-R-026), or the relay ended on an
 //! upstream error.
 
 use std::io::Write as _;
@@ -15,15 +15,34 @@ use crate::config::ClientOrServer;
 use crate::view::log::format_timestamp;
 
 const SOURCE: &str = "bridge";
-/// BR-R-013 — the bridge's own error-line prefix; with the producer-chosen level it decides
-/// `--exit-on-error` (BR-R-026), where headless `run` keys off the level alone (CL-R-031).
+/// BR-R-035 — the prefix of the bridge's own error lines, which starts the `upstream ended` line.
 const ERROR_PREFIX: &str = ferrowl_modbus::bridge::ERROR_PREFIX;
 
-/// BR-R-026, CL-R-060 — a drained line trips `--exit-on-error` only when it is `[bridge]`-sourced
-/// and its producer-chosen level is Error; upstream-leg server lines share the channel but never
-/// exit.
-fn is_exit_trigger(level: ferrowl_modbus::Level, msg: &str) -> bool {
-    level == ferrowl_modbus::Level::Error && msg.starts_with(ERROR_PREFIX)
+/// One drained log line, tagged with the leg that produced it (BR-R-026).
+#[derive(Debug)]
+enum BridgeLine {
+    /// The bridge's own line, the downstream link included.
+    Relay(ferrowl_modbus::Level, String),
+    /// A line of the upstream-leg server, which never decides the exit code.
+    Upstream(String),
+}
+
+fn log_into(
+    tx: tokio::sync::mpsc::UnboundedSender<BridgeLine>,
+    tag: fn(ferrowl_modbus::Level, String) -> BridgeLine,
+) -> impl ferrowl_modbus::LogFn + Clone {
+    move |level: ferrowl_modbus::Level, msg: String| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx.send(tag(level, msg));
+        }
+    }
+}
+
+/// BR-R-026, CL-R-060 — a drained line trips `--exit-on-error` when the bridge itself produced it
+/// at level Error. Upstream-leg server lines share the channel but never exit.
+fn is_exit_trigger(line: &BridgeLine) -> bool {
+    matches!(line, BridgeLine::Relay(ferrowl_modbus::Level::Error, _))
 }
 
 /// Run the bridge described by `args`. Returns the process exit code; never panics on the
@@ -58,20 +77,15 @@ pub async fn run(args: &BridgeArgs) -> i32 {
         }
     };
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(ferrowl_modbus::Level, String)>();
-    let log = move |level: ferrowl_modbus::Level, msg: String| {
-        let tx = tx.clone();
-        async move {
-            let _ = tx.send((level, msg));
-        }
-    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BridgeLine>();
 
     let mut handle = match ferrowl_modbus::bridge::run(
         ferrowl_modbus::bridge::BridgeConfig {
             upstream,
             downstream,
         },
-        log,
+        log_into(tx.clone(), BridgeLine::Relay),
+        log_into(tx, |_, msg| BridgeLine::Upstream(msg)),
     )
     .await
     {
@@ -102,7 +116,7 @@ fn emit(msg: &str, log_file: &mut Option<std::fs::File>) {
 /// (3 with `--exit-on-error`); a clean `Ok(())` keeps `exit_code`.
 fn relay_ended(
     args: &BridgeArgs,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<(ferrowl_modbus::Level, String)>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<BridgeLine>,
     result: Result<Result<(), ferrowl_modbus::Error>, tokio::task::JoinError>,
     log_file: &mut Option<std::fs::File>,
     exit_code: i32,
@@ -112,8 +126,9 @@ fn relay_ended(
         Ok(Err(e)) => e.to_string(),
         Err(e) => e.to_string(),
     };
-    while let Ok((_, queued)) = rx.try_recv() {
-        emit(&queued, log_file);
+    while let Ok(line) = rx.try_recv() {
+        let (BridgeLine::Relay(_, msg) | BridgeLine::Upstream(msg)) = &line;
+        emit(msg, log_file);
     }
     emit(
         &format!("{ERROR_PREFIX} upstream ended: {reason}"),
@@ -126,7 +141,7 @@ fn relay_ended(
 /// arrives, `--exit-on-error` trips, or the relay ends. Returns the exit code.
 async fn drain(
     args: &BridgeArgs,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<(ferrowl_modbus::Level, String)>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<BridgeLine>,
     handle: &mut tokio::task::JoinHandle<Result<(), ferrowl_modbus::Error>>,
     log_file: &mut Option<std::fs::File>,
 ) -> i32 {
@@ -136,14 +151,15 @@ async fn drain(
     let mut exit_code = 0;
     loop {
         tokio::select! {
-            msg = rx.recv() => {
-                let Some((level, msg)) = msg else {
+            line = rx.recv() => {
+                let Some(line) = line else {
                     // Every sender is gone: the relay is ending, possibly with an error.
                     let result = (&mut *handle).await;
                     return relay_ended(args, rx, result, log_file, exit_code);
                 };
-                emit(&msg, log_file);
-                if args.exit_on_error && is_exit_trigger(level, &msg) {
+                let (BridgeLine::Relay(_, msg) | BridgeLine::Upstream(msg)) = &line;
+                emit(msg, log_file);
+                if args.exit_on_error && is_exit_trigger(&line) {
                     exit_code = 3;
                     break;
                 }
@@ -425,25 +441,69 @@ mod tests {
         assert_eq!(exit_code, 0);
     }
 
-    /// BR-R-026, CL-R-060 — only a `[bridge]`-prefixed line whose producer level is Error trips
-    /// `--exit-on-error`: a prefixed Warning and an unprefixed upstream-leg Error do not.
+    /// BR-R-026, CL-R-060 — only the bridge's own Error line trips `--exit-on-error`, with or
+    /// without the `[bridge]` prefix: its Warning and any upstream-leg line do not.
     #[test]
-    fn ut_exit_trigger_tests_prefix_and_level() {
+    fn ut_exit_trigger_tests_producer_and_level() {
         use ferrowl_modbus::Level;
-        let prefixed = format!("{ERROR_PREFIX} downstream connect failed: refused.");
-        assert!(is_exit_trigger(Level::Error, &prefixed));
-        assert!(!is_exit_trigger(Level::Warning, &prefixed));
-        assert!(!is_exit_trigger(
+        assert!(is_exit_trigger(&BridgeLine::Relay(
             Level::Error,
-            "TLS handshake with 127.0.0.1:1 failed: bad certificate."
-        ));
+            "downstream gone".to_string()
+        )));
+        assert!(!is_exit_trigger(&BridgeLine::Relay(
+            Level::Warning,
+            format!("{ERROR_PREFIX} downstream connect failed: refused.")
+        )));
+        assert!(!is_exit_trigger(&BridgeLine::Upstream(format!(
+            "{ERROR_PREFIX} looks like a bridge failure"
+        ))));
+    }
+
+    /// BR-R-026, BR-R-012 — `drain` exits 3 at once on the bridge's own Error line and runs to
+    /// its deadline on an upstream-leg line; both lines reach `--log-file`.
+    #[tokio::test]
+    async fn ut_bridge_drain_exits_by_producer() {
+        let cases = [
+            (
+                BridgeLine::Relay(ferrowl_modbus::Level::Error, "downstream gone".to_string()),
+                "downstream gone",
+                60,
+                3,
+            ),
+            (
+                BridgeLine::Upstream("[bridge] upstream text".to_string()),
+                "[bridge] upstream text",
+                1,
+                0,
+            ),
+        ];
+        for (line, text, duration, expected) in cases {
+            let dir = reserve_temp_dir("ferrowl_cl_bridge_producer");
+            let log_path = dir.join("producer.log").to_str().unwrap().to_string();
+            let mut args = base_args();
+            args.duration = Some(duration);
+            args.log_file = Some(log_path.clone());
+            args.exit_on_error = true;
+            let mut log_file = crate::cli::open_log_file(args.log_file.as_deref()).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut handle = tokio::spawn(std::future::pending());
+            tx.send(line).unwrap();
+
+            let started = Instant::now();
+            let code = drain(&args, &mut rx, &mut handle, &mut log_file).await;
+
+            assert_eq!(code, expected, "{text}");
+            assert!(started.elapsed() < Duration::from_secs(10), "{text}");
+            let contents = std::fs::read_to_string(&log_path).unwrap();
+            assert!(contents.contains(text), "{contents}");
+        }
     }
 
     /// BR-R-026, CL-R-060 — with `--exit-on-error` set and no downstream listening, a forwarded
-    /// request answers `GatewayPathUnavailable` and logs a `[bridge]`-prefixed Error line, making
-    /// the run exit 3.
+    /// request answers `GatewayPathUnavailable`, and the bridge's own Error line makes the run
+    /// exit 3.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ut_bridge_exit_on_error_tests_prefix_and_level() {
+    async fn ut_bridge_exit_on_error_trips_on_relay_failure() {
         // Nothing listens on this downstream port.
         let downstream_port = reserve_tcp_port().release();
         let upstream_port = reserve_tcp_port().release();

@@ -24,9 +24,9 @@ pub(crate) fn link_end(result: rust_modbus::Result<()>) -> Result<(), Error> {
 /// loop, no reconnect (edge-cases.md: "Upstream RTU serial loss ends the bridge task with an
 /// error; there is no reconnect for the upstream side").
 ///
-/// No `log: L` parameter here, unlike `upstream_tcp::run`: that one takes `log` only to warn on
-/// a self-signed TLS certificate fallback (BR-R-011), and RTU has no TLS concept at all — there
-/// is nothing this layer ever logs.
+/// No `upstream_log: L` parameter here, unlike `upstream_tcp::run`: that one takes
+/// `upstream_log` only to warn on a self-signed TLS certificate fallback (BR-R-011), and RTU has
+/// no TLS concept at all — there is nothing this layer ever logs.
 pub(crate) async fn run<S, F, L>(
     config: &Config,
     service: BridgeService<S, F, L>,
@@ -124,7 +124,7 @@ mod tests {
             });
         }
 
-        let service = BridgeService::new(downstream, None, sink());
+        let service = BridgeService::new(downstream, None, sink(), sink());
 
         // The upstream link: a duplex pair served by BridgeService, driven by an ordinary
         // RmClient the same way `server_core.rs`'s own broadcast test drives its server.
@@ -195,7 +195,7 @@ mod tests {
                 true,
                 sink(),
             );
-        let service = BridgeService::new(downstream, None, sink());
+        let service = BridgeService::new(downstream, None, sink(), sink());
 
         let result = run(&bad_config(), service).await;
         assert!(result.is_err());
@@ -232,7 +232,7 @@ mod tests {
                 true,
                 sink(),
             );
-        let service = BridgeService::new(downstream, None, sink());
+        let service = BridgeService::new(downstream, None, sink(), sink());
         let (server_end, client_end) = tokio::io::duplex(64);
         let server = ModbusServer::new(service);
         let task = tokio::spawn(async move {
