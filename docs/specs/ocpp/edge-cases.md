@@ -132,14 +132,19 @@
 | **OC-E-099** | `C_OCPP` `Set` of `Charging State` with a value other than the five OCPP names | raises the Lua error `cannot set connector field 'Charging State'`, as a value of the wrong type does. The charging state stays unchanged (OC-R-198) |
 | **OC-E-100** | 2.x client with no connector opens the `TransactionEvent` send dialog | the template keeps its fixed `chargingState` `Charging`, because no connector state exists to prefill it from (OC-R-207) |
 | **OC-E-101** | `C_OCPP` raw `TransactionEvent` with a `transactionInfo` override | the override is a scalar (SC-R-042) and replaces the prefilled object, so the send fails as an invalid payload (OC-R-209) |
-| **OC-E-102** | 2.x EVSE with several connectors | the operator's charging state edit, the send dialog prefill and every client-built `TransactionEvent` for any of its connectors use the charging state of the EVSE's first connector, as the status edit and the transaction shortcuts do. A `C_OCPP` `Connector(id):Set` still writes connector `id` (OC-R-198, OC-R-207, OC-R-209) |
-| **OC-E-103** | `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | the registration status stays unchanged (OC-R-214) |
-| **OC-E-104** | `C_OCPP` `Set` of `Registration Status` | raises the error for a field that is not settable, and the status stays unchanged (OC-R-215) |
-| **OC-E-105** | A client is created in the setup dialog from an existing device config file | it takes `auto_boot` from the file, and the `Auto Boot` toggle has no effect (OC-R-217) |
-| **OC-E-106** | 2.x EVSE with several connectors, `BootNotification` answered `Accepted` | each connector gets its own `StatusNotification` with its own connector id and status (OC-R-213) |
-| **OC-E-107** | `StatusNotification` or `MeterValues` sent through `C_OCPP` `Connector(id)` on a 2.x EVSE with several connectors | reports the connector with that connector id, not the EVSE's first connector |
-| **OC-E-108** | An automatic `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | the CS sends the next one 30 s after the failure (OC-R-211) |
-| **OC-E-109** | An operator's or a script's `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | it does not move the time of the next automatic one (OC-R-211) |
+| **OC-E-102** | 2.x EVSE with several connectors | the operator's charging state edit, the send dialog prefill and every client-built `TransactionEvent` for any of its connectors use the charging state of the EVSE's first connector, as the status edit and the transaction shortcuts do. The `Ended` event after a remote stop or reset, and its `StatusNotification`, use the connector that held the transaction (OC-R-210, OC-R-211, OC-R-215). A `C_OCPP` `Connector(id):Set` still writes connector `id` (OC-R-198, OC-R-207, OC-R-209) |
+| **OC-E-103** | 2.x `Reset` with type `OnIdle`, or `ImmediateAndResume` in 2.1, during a live transaction | the transaction ends at once and is reported as for type `Immediate`. The client neither waits for the transaction to end nor resumes it, which deviates from OCPP (OC-R-071, OC-R-213). |
+| **OC-E-104** | Reset of a connector without a live transaction | the connector returns to available and sends neither a stop message nor a `StatusNotification`, so the CSMS keeps the last reported status (OC-R-071, OC-R-211, OC-R-215). |
+| **OC-E-105** | Connection drops after a remote stop or reset but before the stop message is sent | the transaction stays cleared, and the message is neither queued nor resent (OC-R-210, OC-R-211). |
+| **OC-E-106** | CSMS rejects a transmitted transaction-stop message or never answers it | the `StatusNotification` still follows, with the connector's current status (OC-R-215). |
+| **OC-E-107** | Connector removed after a remote stop or reset ended its transaction, before its `StatusNotification` is sent | the stop message is still sent, the `StatusNotification` is skipped (OC-R-215). |
+| **OC-E-108** | An automatic `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | the CS sends the next one 30 s after the failure (OC-R-222) |
+| **OC-E-109** | An operator's or a script's `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | it does not move the time of the next automatic one (OC-R-222) |
+| **OC-E-110** | `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | the registration status stays unchanged (OC-R-225) |
+| **OC-E-111** | `C_OCPP` `Set` of `Registration Status` | raises the error for a field that is not settable, and the status stays unchanged (OC-R-226) |
+| **OC-E-112** | A client is created in the setup dialog from an existing device config file | it takes `auto_boot` from the file, and the `Auto Boot` toggle has no effect (OC-R-228) |
+| **OC-E-113** | 2.x EVSE with several connectors, `BootNotification` answered `Accepted` | each connector gets its own `StatusNotification` with its own connector id and status (OC-R-224) |
+| **OC-E-114** | `StatusNotification` or `MeterValues` sent through `C_OCPP` `Connector(id)` on a 2.x EVSE with several connectors | reports the connector with that connector id, not the EVSE's first connector |
 
 ---
 

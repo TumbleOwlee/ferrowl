@@ -90,7 +90,7 @@ pub struct OcppSetupDialog {
     /// client redial (OC-R-048) or server bind retry (OC-R-083). Shown for every role.
     #[focus]
     pub reconnect: Widget<SelectionState<ReconnectChoice>, Selection<ReconnectChoice>>,
-    /// Send `BootNotification` automatically after each connection (OC-R-217). Client role only.
+    /// Send `BootNotification` automatically after each connection (OC-R-228). Client role only.
     #[focus(when = {self.role.get_value() == OcppRole::Client})]
     pub auto_boot: Widget<SelectionState<ReconnectChoice>, Selection<ReconnectChoice>>,
     /// Read-only display, derived from `tls_level` alone (OC-R-127): `wss://` whenever the
@@ -1091,7 +1091,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-217 — the client's `Auto Boot` toggle opens `On` and resolves into the spec.
+    /// OC-R-228 — the client's `Auto Boot` toggle opens `On` and resolves into the spec.
     fn ut_auto_boot_toggle_resolves_for_client() {
         let mut d = OcppSetupDialog::new(); // Client by default
         set_input(&mut d.name, "cs-1");
@@ -1103,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-217 — editing an existing client spec prefills the `Auto Boot` toggle from the spec.
+    /// OC-R-228 — editing an existing client spec prefills the `Auto Boot` toggle from the spec.
     fn ut_edit_prefills_auto_boot_off() {
         let spec = OcppSpec {
             name: "cs-1".into(),
@@ -1125,7 +1125,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-217 — the `Auto Boot` toggle is rendered and focusable for the client role only.
+    /// OC-R-228 — the `Auto Boot` toggle is rendered and focusable for the client role only.
     fn ut_auto_boot_hidden_for_server_role() {
         for server in [false, true] {
             let mut d = OcppSetupDialog::new();

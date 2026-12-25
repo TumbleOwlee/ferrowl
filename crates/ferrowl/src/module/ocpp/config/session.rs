@@ -108,7 +108,7 @@ pub struct OcppSpec {
     /// (OC-R-083). `None` falls back to the default (on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect: Option<bool>,
-    /// Send `BootNotification` automatically after each connection (OC-R-210). `None` = on.
+    /// Send `BootNotification` automatically after each connection (OC-R-221). `None` = on.
     /// Ignored for the server role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_boot: Option<bool>,
@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-216 — the runtime spec takes the automatic boot switch from the device config.
+    /// OC-R-227 — the runtime spec takes the automatic boot switch from the device config.
     fn ut_from_parts_carries_auto_boot() {
         use super::super::device::OcppDeviceConfig;
 

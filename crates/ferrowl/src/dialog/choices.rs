@@ -60,7 +60,7 @@ impl Parity {
 
 /// Auto-reconnect toggle: client redial (OC-R-048, OC-R-107) or server bind retry
 /// (OC-R-083, OC-R-108–109), reused verbatim for the monitor's serial-open retry (MB-R-141) and
-/// the OCPP `Auto Boot` toggle (OC-R-217).
+/// the OCPP `Auto Boot` toggle (OC-R-228).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReconnectChoice {
     On,

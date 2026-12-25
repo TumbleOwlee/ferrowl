@@ -242,7 +242,7 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-155** — Skip-Verify On hides both the client-role Root Store toggle and the shared CA list (OC-R-125) per OC-R-111.
 
-**OC-R-217** — The setup dialog's client role offers an `Auto Boot` toggle with `On` and `Off` for the automatic boot (OC-R-216), hidden for the server role.
+**OC-R-228** — The setup dialog's client role offers an `Auto Boot` toggle with `On` and `Off` for the automatic boot (OC-R-227), hidden for the server role.
 
 ### Setup dialog — TLS selector and Basic Auth
 
@@ -364,21 +364,21 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-062** — Losing the connection halts all automatic transmission and resets the heartbeat cadence counter.
 
-**OC-R-210** — With the automatic boot on (OC-R-216), the CS, which is the charging station a client simulates, sends one `BootNotification` after each successful connection, reconnects included, in 1.6, 2.0.1 and 2.1.
+**OC-R-221** — With the automatic boot on (OC-R-227), the CS, which is the charging station a client simulates, sends one `BootNotification` after each successful connection, reconnects included, in 1.6, 2.0.1 and 2.1.
 
-**OC-R-211** — With the automatic boot on (OC-R-216), a `BootNotification` answer of `Pending` or `Rejected` makes the CS send the next `BootNotification` after the interval the answer carries, or after 30 s when that interval is absent or 0.
+**OC-R-222** — With the automatic boot on (OC-R-227), a `BootNotification` answer of `Pending` or `Rejected` makes the CS send the next `BootNotification` after the interval the answer carries, or after 30 s when that interval is absent or 0.
 
-**OC-R-212** — While the registration status (OC-R-214) is `Accepted`, the CS sends no further automatic `BootNotification` on that connection.
+**OC-R-223** — While the registration status (OC-R-225) is `Accepted`, the CS sends no further automatic `BootNotification` on that connection.
 
-**OC-R-213** — With the automatic boot on (OC-R-216), a `BootNotification` answer of `Accepted` makes the CS send one `StatusNotification` per connector with that connector's current status.
+**OC-R-224** — With the automatic boot on (OC-R-227), a `BootNotification` answer of `Accepted` makes the CS send one `StatusNotification` per connector with that connector's current status.
 
-**OC-R-214** — The CS's registration status is the status of the latest `BootNotification` answer on the current connection, whether the CS, an operator or a script sent the request.
+**OC-R-225** — The CS's registration status is the status of the latest `BootNotification` answer on the current connection, whether the CS, an operator or a script sent the request.
 
-**OC-R-218** — The CS's registration status (OC-R-214) is `None` while the client is disconnected or the current connection has no `BootNotification` answer yet.
+**OC-R-229** — The CS's registration status (OC-R-225) is `None` while the client is disconnected or the current connection has no `BootNotification` answer yet.
 
-**OC-R-215** — The client view shows the registration status (OC-R-214) at charge-point level under the label `Registration Status`, which is also the field name for `C_OCPP` `Get` (SC-R-085).
+**OC-R-226** — The client view shows the registration status (OC-R-225) at charge-point level under the label `Registration Status`, which is also the field name for `C_OCPP` `Get` (SC-R-085).
 
-**OC-R-220** — With the automatic boot on (OC-R-216), the CS holds back automatic Heartbeat and MeterValues while the registration status (OC-R-214) is not `Accepted`.
+**OC-R-220** — With the automatic boot on (OC-R-227), the CS holds back automatic Heartbeat and MeterValues while the registration status (OC-R-225) is not `Accepted`.
 
 **OC-R-198** — In 2.0.1 and 2.1, each connector carries a charging state, one of `Charging`, `EVConnected`, `SuspendedEV`, `SuspendedEVSE`, `Idle`, which the operator sets like the connector's status.
 
@@ -412,7 +412,7 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-136** — A remote stop clears the transaction (OC-R-070), clears the transaction-scoped charging limit, returns the connector to available.
 
-**OC-R-071** — A reset returns every connector to available, clears its transaction, zeroes its session energy.
+**OC-R-071** — A reset returns every connector to available, clears its transaction, zeroes its session energy, limited to the named EVSE's connectors when a 2.x reset names an EVSE other than `0`.
 
 **OC-R-122** — Whenever a transaction-start message (`StartTransaction` or `TransactionEvent` `eventType=Started`) is transmitted, by RFID/operator action or accepted remote-start (OC-R-070), the same send also transmits a `StatusNotification` for that connector with its updated status: `ChargePointStatus::Charging` for 1.6, `ConnectorStatusEnumType::Occupied` for 2.0.1/2.1.
 
@@ -424,13 +424,31 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-205** — Clearing a 2.x connector's transaction by the stop shortcut, from the operator or a `C_OCPP` script, or by remote stop (OC-R-136) sets its charging state to `Idle`.
 
-**OC-R-206** — A 2.x `TransactionEvent` with `eventType=Ended` is built after OC-R-205 sets the charging state to `Idle`, so it carries `chargingState` `Idle`.
+**OC-R-206** — A 2.x `TransactionEvent` with `eventType=Ended` is built after OC-R-205 or OC-R-208 sets the charging state to `Idle`, so it carries `chargingState` `Idle`.
 
 **OC-R-207** — The 2.x `TransactionEvent` send dialog prefills `transactionInfo.chargingState` in its template with the current charging state (OC-R-198) of the connector selected in the view, or of the first connector when the charge-point level is selected.
 
-**OC-R-208** — A 2.x reset (OC-R-071) sets every connector's charging state to `Idle`.
+**OC-R-208** — A 2.x reset (OC-R-071) sets the charging state of every connector it resets to `Idle`.
 
 **OC-R-209** — A `C_OCPP` script's raw `TransactionEvent` for a 2.x connector carries that connector's current charging state (OC-R-198) as `transactionInfo.chargingState`.
+
+**OC-R-210** — A remote stop that ends a live transaction (OC-R-136) transmits the transaction-stop message with that transaction's ID: `StopTransaction` for 1.6, `TransactionEvent` with `eventType=Ended` for 2.0.1/2.1.
+
+**OC-R-211** — A reset (OC-R-071) transmits one transaction-stop message (OC-R-210), with the transaction's ID, for each live transaction it ends.
+
+**OC-R-212** — A 1.6 `StopTransaction` sent under OC-R-210 or OC-R-211 carries the reason `Remote` after a remote stop, `SoftReset` after a `Soft` reset and `HardReset` after a `Hard` reset.
+
+**OC-R-213** — A 2.x `TransactionEvent` `Ended` sent under OC-R-210 or OC-R-211 carries the stopped reason `Remote` after a remote stop and `ImmediateReset` after a reset.
+
+**OC-R-214** — A transaction-stop message sent under OC-R-210 or OC-R-211 carries the connector's meter reading from before the remote stop or reset changed any value, as `meterStop` in 1.6 and as `meterValue` with the samples of a `MeterValues` message in 2.x.
+
+**OC-R-215** — Whenever a transaction-stop message is transmitted, by the operator, a `C_OCPP` script, a remote stop (OC-R-210) or a reset (OC-R-211), a `StatusNotification` with the connector's current status follows it. This includes a 2.x `TransactionEvent` `Ended` written by hand.
+
+**OC-R-216** — The client answers the remote stop or reset Call before it transmits the resulting transaction-stop message (OC-R-210, OC-R-211).
+
+**OC-R-217** — A 2.x `TransactionEvent` `Ended` sent under OC-R-210 or OC-R-211 carries the trigger reason `RemoteStop` after a remote stop and `ResetCommand` after a reset.
+
+**OC-R-218** — A transaction-stop message sent under OC-R-210 or OC-R-211 carries no ID token, neither `idTag` in 1.6 nor `idToken` in 2.x.
 
 ---
 
@@ -472,9 +490,9 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-142** — Each of the four 1.6 optional identity fields (OC-R-104) that is empty is omitted from `BootNotification` entirely; valued, it is included under its wire name (`iccid`, `imsi`, `meterSerialNumber`, `meterType`).
 
-**OC-R-216** — A client device config carries the switch `auto_boot` for the automatic boot, on when the key is missing.
+**OC-R-227** — A client device config carries the switch `auto_boot` for the automatic boot, on when the key is missing.
 
-**OC-R-219** — With the automatic boot off (OC-R-216), the CS sends no `BootNotification` by itself.
+**OC-R-219** — With the automatic boot off (OC-R-227), the CS sends no `BootNotification` by itself.
 
 ### Start, stop and restart
 

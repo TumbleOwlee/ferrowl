@@ -12,19 +12,22 @@ use rust_modbus::{
 pub(crate) struct BridgeService<S, F, L> {
     downstream: DownstreamHandle<S, F>,
     unit_filter: Option<UnitIdFilter>,
-    log: L,
+    relay_log: L,
+    upstream_log: L,
 }
 
 impl<S, F, L> BridgeService<S, F, L> {
     pub(crate) fn new(
         downstream: DownstreamHandle<S, F>,
         unit_filter: Option<UnitIdFilter>,
-        log: L,
+        relay_log: L,
+        upstream_log: L,
     ) -> Self {
         Self {
             downstream,
             unit_filter,
-            log,
+            relay_log,
+            upstream_log,
         }
     }
 }
@@ -81,7 +84,7 @@ where
     L: LogFn + Clone + Send + Sync + 'static,
 {
     async fn on_accept_error(&self, error: &rust_modbus::Error) -> rust_modbus::AcceptErrorAction {
-        crate::server_core::on_listener_accept_error(&self.log, error).await
+        crate::server_core::on_listener_accept_error(&self.upstream_log, error).await
     }
 
     async fn on_request(
@@ -93,7 +96,7 @@ where
         forward_and_relay(
             &self.downstream,
             &self.unit_filter,
-            &self.log,
+            &self.relay_log,
             unit,
             request,
         )
@@ -106,7 +109,7 @@ where
     L: LogFn + Clone + Send + Sync + 'static,
 {
     async fn on_accept_error(&self, error: &rust_modbus::Error) -> rust_modbus::AcceptErrorAction {
-        crate::server_core::on_listener_accept_error(&self.log, error).await
+        crate::server_core::on_listener_accept_error(&self.upstream_log, error).await
     }
 
     async fn on_request(
@@ -118,7 +121,7 @@ where
         forward_and_relay(
             &self.downstream,
             &self.unit_filter,
-            &self.log,
+            &self.relay_log,
             unit,
             request,
         )
@@ -131,7 +134,7 @@ where
     L: LogFn + Clone + Send + Sync + 'static,
 {
     async fn on_accept_error(&self, error: &rust_modbus::Error) -> rust_modbus::AcceptErrorAction {
-        crate::server_core::on_listener_accept_error(&self.log, error).await
+        crate::server_core::on_listener_accept_error(&self.upstream_log, error).await
     }
 
     async fn on_request(
@@ -143,7 +146,7 @@ where
         forward_and_relay(
             &self.downstream,
             &self.unit_filter,
-            &self.log,
+            &self.relay_log,
             unit,
             request,
         )
@@ -156,7 +159,7 @@ where
     L: LogFn + Clone + Send + Sync + 'static,
 {
     async fn on_accept_error(&self, error: &rust_modbus::Error) -> rust_modbus::AcceptErrorAction {
-        crate::server_core::on_listener_accept_error(&self.log, error).await
+        crate::server_core::on_listener_accept_error(&self.upstream_log, error).await
     }
 
     async fn on_request(
@@ -168,7 +171,7 @@ where
         forward_and_relay(
             &self.downstream,
             &self.unit_filter,
-            &self.log,
+            &self.relay_log,
             unit,
             request,
         )
@@ -182,7 +185,7 @@ where
     L: LogFn + Clone + Send + Sync + 'static,
 {
     async fn on_accept_error(&self, error: &rust_modbus::Error) -> rust_modbus::AcceptErrorAction {
-        crate::server_core::on_listener_accept_error(&self.log, error).await
+        crate::server_core::on_listener_accept_error(&self.upstream_log, error).await
     }
 
     async fn on_request(
@@ -194,7 +197,7 @@ where
         forward_and_relay(
             &self.downstream,
             &self.unit_filter,
-            &self.log,
+            &self.relay_log,
             unit,
             request,
         )
@@ -277,7 +280,7 @@ mod tests {
         let downstream = downstream_with_fixed_responder(expected.clone(), log.clone());
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        let service = BridgeService::new(downstream, None, log);
+        let service = BridgeService::new(downstream, None, log.clone(), log);
 
         let (server_end, client_end) = tokio::io::duplex(256);
         let modbus = ModbusServer::new(service);
@@ -310,7 +313,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let filter = UnitIdFilter::parse("1").unwrap();
-        let service = BridgeService::new(downstream, Some(filter), log);
+        let service = BridgeService::new(downstream, Some(filter), log.clone(), log);
 
         let (server_end, client_end) = tokio::io::duplex(256);
         let modbus = ModbusServer::new(service);
@@ -342,7 +345,7 @@ mod tests {
         let downstream = downstream_with_fixed_responder(expected.clone(), log.clone());
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        let service = BridgeService::new(downstream, None, log);
+        let service = BridgeService::new(downstream, None, log.clone(), log);
 
         let (server_end, client_end) = tokio::io::duplex(256);
         let modbus = ModbusServer::new(service);
@@ -362,11 +365,12 @@ mod tests {
         let _ = serving.await;
     }
 
-    /// BR-R-012, BR-R-033 — a downstream gateway exception is logged at Error with
-    /// the `[bridge]` prefix, naming the unit id.
+    /// BR-R-012, BR-R-026, BR-R-033 — a downstream gateway exception is logged at Error with
+    /// the `[bridge]` prefix, naming the unit id, as the bridge's own line.
     #[tokio::test]
     async fn ut_service_gateway_exception_logged_with_bridge_prefix() {
         let (log, lines) = recording_log();
+        let (upstream_log, upstream_lines) = recording_log();
         let downstream: DownstreamHandle<FrameTransport<DuplexStream, Rtu>, Rtu> =
             DownstreamHandle::spawn(
                 || async {
@@ -382,7 +386,7 @@ mod tests {
                 log.clone(),
             );
 
-        let service = BridgeService::new(downstream, None, log);
+        let service = BridgeService::new(downstream, None, log, upstream_log);
 
         let (server_end, client_end) = tokio::io::duplex(256);
         let modbus = ModbusServer::new(service);
@@ -406,6 +410,12 @@ mod tests {
             lines.lock()
         );
 
+        assert!(
+            upstream_lines.lock().is_empty(),
+            "{:?}",
+            upstream_lines.lock()
+        );
+
         handle.shutdown().await;
         let _ = serving.await;
     }
@@ -421,7 +431,7 @@ mod tests {
         let (log, lines) = recording_log();
         let downstream = downstream_with_fixed_responder(exception, log.clone());
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let service = BridgeService::new(downstream, None, log);
+        let service = BridgeService::new(downstream, None, log.clone(), log);
 
         let (server_end, client_end) = tokio::io::duplex(256);
         let modbus = ModbusServer::new(service);
@@ -450,7 +460,7 @@ mod tests {
         let _ = serving.await;
     }
 
-    /// MB-R-281, MB-R-283, BR-R-031, BR-R-034 — every `BridgeService` impl answers a transient
+    /// MB-R-281, MB-R-283, BR-R-026, BR-R-031, BR-R-034 — every `BridgeService` impl answers a transient
     /// upstream `accept()` error with a Warning and `Continue`, and a fatal or unclassified one
     /// with `Stop`; an impl lacking the hook would answer the upstream default `Stop` for both.
     #[tokio::test]
@@ -474,7 +484,8 @@ mod tests {
 
         macro_rules! check {
             ($stream:ty, $framing:ty) => {{
-                let (log, lines) = recording_log();
+                let (relay_log, relay_lines) = recording_log();
+                let (upstream_log, upstream_lines) = recording_log();
                 let downstream: DownstreamHandle<FrameTransport<$stream, $framing>, $framing> =
                     DownstreamHandle::spawn(
                         || async {
@@ -490,9 +501,9 @@ mod tests {
                             .await
                         },
                         true,
-                        log.clone(),
+                        relay_log.clone(),
                     );
-                let service = BridgeService::new(downstream, None, log);
+                let service = BridgeService::new(downstream, None, relay_log, upstream_log);
                 assert_eq!(
                     service.on_accept_error(&transient).await,
                     AcceptErrorAction::Continue
@@ -501,9 +512,10 @@ mod tests {
                     service.on_accept_error(&fatal).await,
                     AcceptErrorAction::Stop
                 );
-                let logged = lines.lock().clone();
+                let logged = upstream_lines.lock().clone();
                 assert_eq!(logged.len(), 1, "{logged:?}");
                 assert_eq!(logged[0].0, crate::Level::Warning);
+                assert!(relay_lines.lock().is_empty(), "{:?}", relay_lines.lock());
             }};
         }
         check!(ClientStream, Tcp);

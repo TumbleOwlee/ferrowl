@@ -84,9 +84,8 @@ pub struct BridgeArgs {
     #[arg(long = "log-file", value_name = "FILE")]
     pub log_file: Option<String>,
 
-    /// Exit with code 2 if a drained log line starts with the `[bridge]` prefix bridge errors are
-    /// logged under. This is plain log-string detection, not a structured error channel, so it
-    /// only catches errors that are actually logged.
+    /// Exit with code 3 if the bridge itself logs a line at level error. Lines of the
+    /// upstream-side server never trip it.
     #[arg(long = "exit-on-error")]
     pub exit_on_error: bool,
 }
@@ -1493,10 +1492,14 @@ mod tests {
     }
 
     #[test]
-    /// CL-R-015 — --exit-on-error exists only on the run subcommand.
-    fn ut_exit_on_error_is_run_only() {
+    /// CL-R-015 — --exit-on-error is accepted only on run and bridge.
+    fn ut_exit_on_error_accepted_on_run_and_bridge() {
         assert!(CliArgs::try_parse_from(["ferrowl", "--exit-on-error"]).is_err());
         assert!(CliArgs::try_parse_from(["ferrowl", "run", "--exit-on-error"]).is_ok());
+        assert!(CliArgs::try_parse_from(["ferrowl", "bridge", "--exit-on-error"]).is_ok());
+        let migrate = ["ferrowl", "migrate", "-i", "a.toml", "-o", "b.toml"];
+        assert!(CliArgs::try_parse_from(migrate).is_ok());
+        assert!(CliArgs::try_parse_from(migrate.into_iter().chain(["--exit-on-error"])).is_err());
     }
 
     #[test]

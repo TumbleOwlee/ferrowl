@@ -143,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-105 — a setup naming an existing device file takes `auto_boot` from the file, not
+    /// OC-E-112 — a setup naming an existing device file takes `auto_boot` from the file, not
     /// from the dialog.
     fn ut_existing_device_file_keeps_its_auto_boot() {
         use crate::convert::{Converter, FileType};

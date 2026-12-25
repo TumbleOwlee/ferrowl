@@ -103,6 +103,10 @@ impl ClientState for CsState {
     }
 }
 
+fn status_notification(connector_id: i64, status: &str) -> serde_json::Value {
+    serde_json::json!({ "connectorId": connector_id, "errorCode": "NoError", "status": status })
+}
+
 impl ClientVersion for V1_6 {
     type Cs = CsState;
     type Handler = CsStateHandler;
@@ -292,6 +296,11 @@ impl ClientVersion for V1_6 {
         }
     }
 
+    fn connector_status_payload(s: &CsState, connector_id: i64) -> Option<serde_json::Value> {
+        s.connector(connector_id)
+            .map(|c| status_notification(c.connector_id, &c.status))
+    }
+
     fn state_payload(s: &CsState, name: &str, scope: Scope) -> serde_json::Value {
         let conn = scope
             .connector
@@ -340,11 +349,9 @@ impl ClientVersion for V1_6 {
                 "timestamp": rfc3339_now(),
                 "idTag": rfid,
             }),
-            "StatusNotification" => serde_json::json!({
-                "connectorId": cid,
-                "errorCode": "NoError",
-                "status": conn.map_or_default(|c| c.status.clone()),
-            }),
+            "StatusNotification" => {
+                status_notification(cid, conn.map_or("", |c| c.status.as_str()))
+            }
             _ => serde_json::json!({}),
         }
     }
@@ -370,9 +377,7 @@ impl ClientVersion for V1_6 {
                 c.session_energy = 0.0;
             }
             "StopTransaction" => {
-                c.transaction_id = None;
-                c.limit = None;
-                c.status = "Available".to_string();
+                c.end_tx();
             }
             _ => {}
         }
@@ -621,5 +626,16 @@ mod tests {
         <V1_6 as ClientVersion>::track_meter_reset(&s, &mut was_active, &mut tick);
         assert!(was_active);
         assert_eq!(tick, 0); // reset on transition to active
+    }
+
+    #[test]
+    /// The status payload is built from the connector with the given ID.
+    fn ut_connector_status_payload_by_connector_id() {
+        let mut s = state_with(&[1, 2]);
+        s.connector_mut(2).expect("connector exists").status = "Charging".to_string();
+        let payload = V1_6::connector_status_payload(&s, 2).expect("connector 2 exists");
+        assert_eq!(payload["connectorId"], 2);
+        assert_eq!(payload["status"], "Charging");
+        assert_eq!(V1_6::connector_status_payload(&s, 9), None);
     }
 }

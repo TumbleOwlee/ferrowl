@@ -303,6 +303,10 @@ impl<V: ClientVersion> ClientView<V> {
         // start is acknowledged.
         let is_tx_start = name == "StartTransaction" || started_tx.is_some();
         let auto_boot = self.spec.auto_boot.unwrap_or(true);
+        // OC-R-215, OC-E-106: a stop is followed by the status whether or not the CSMS accepts it.
+        let is_tx_end = name == "StopTransaction"
+            || (name == "TransactionEvent"
+                && payload.get("eventType").and_then(|v| v.as_str()) == Some("Ended"));
         tokio::spawn(async move {
             match V::decode_call(&name, payload) {
                 Ok(action) => match sender.clone().send_scoped(action, scope).await {
@@ -333,7 +337,7 @@ impl<V: ClientVersion> ClientView<V> {
                                 .await;
                             }
                         }
-                        if is_tx_start {
+                        if is_tx_start || is_tx_end {
                             let _ = crate::module::ocpp::client::backend::send_status_notification(
                                 sender, &state, scope,
                             )
@@ -350,6 +354,12 @@ impl<V: ClientVersion> ClientView<V> {
                         log.write()
                             .await
                             .write(Level::Error, &format!("{name} failed: {e}"));
+                        if is_tx_end {
+                            let _ = crate::module::ocpp::client::backend::send_status_notification(
+                                sender, &state, scope,
+                            )
+                            .await;
+                        }
                     }
                 },
                 Err(e) => {
@@ -862,6 +872,8 @@ mod tests {
 
     use super::*;
     use crate::module::ocpp::client::backend::Dir;
+    use crate::module::ocpp::client::backend::testing::{Calls, Fault, start_csms};
+    use crate::module::ocpp::client::v2_0_1::state::CsState as CsState2x;
     use crate::module::ocpp::config::session::{OcppProtocol, OcppRole, OcppSpec, OcppVersion};
     use crate::module::view::ModuleView;
     use ferrowl_ocpp::csms::{self, CsmsActionHandler};
@@ -2112,6 +2124,225 @@ mod tests {
         );
     }
 
+    /// A view connected to a CSMS that records every Call. `timeout_ms` is the view's Call
+    /// timeout.
+    async fn connected_view<V: ClientVersion>(
+        version: OcppVersion,
+        fault: Fault,
+        timeout_ms: Option<u64>,
+    ) -> (csms::Server<V>, ClientView<V>, Calls)
+    where
+        V::Action: Clone,
+    {
+        let calls = Calls::default();
+        let server = start_csms::<V>(calls.clone(), fault).await;
+        let addr = wait_until(
+            "CSMS listener bind",
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(10),
+            || server.local_addr(),
+        )
+        .await;
+        let mut v = client_view::<V>(version, addr.port());
+        v.spec.timeout_ms = timeout_ms;
+        // These tests count the Calls of a stop, so the station must not boot by itself.
+        v.spec.auto_boot = Some(false);
+        let handler = v.make_handler();
+        v.backend
+            .start(&v.spec, &v.device, &v.log, handler)
+            .await
+            .expect("start");
+        wait_until(
+            "client comes online",
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(10),
+            || v.backend.is_online().then_some(()),
+        )
+        .await;
+        (server, v, calls)
+    }
+
+    /// Wait for `count` Calls and return them.
+    async fn received(calls: &Calls, count: usize) -> Vec<(String, serde_json::Value)> {
+        wait_until(
+            "the CSMS receives the Calls",
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(5),
+            || (calls.lock().len() >= count).then_some(()),
+        )
+        .await;
+        calls.lock().clone()
+    }
+
+    fn names(calls: &[(String, serde_json::Value)]) -> Vec<&str> {
+        calls.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// Put connector 1 of a 1.6 station into a running transaction.
+    fn charge_16(v: &ClientView<ferrowl_ocpp::V1_6>) {
+        with_state_mut(&v.state, |s| {
+            let c = s.connector_mut(1).expect("default connector");
+            c.transaction_id = Some(42);
+            c.status = "Charging".into();
+        });
+    }
+
+    fn tx_16(v: &ClientView<ferrowl_ocpp::V1_6>) -> Option<i64> {
+        with_state_mut(&v.state, |s| {
+            s.connector_mut(1)
+                .expect("default connector")
+                .transaction_id
+        })
+    }
+
+    /// Put connector 1 of a 2.x station into a running transaction.
+    fn charge_2x<V: ClientVersion<Cs = CsState2x>>(v: &ClientView<V>) {
+        with_state_mut(&v.state, |s| {
+            let c = s.connector_mut(1).expect("default connector");
+            c.transaction_id = Some("tx-1".into());
+            c.status = "Occupied".into();
+        });
+    }
+
+    async fn operator_stop_2x<V: ClientVersion<Cs = CsState2x>>(version: OcppVersion)
+    where
+        V::Action: Clone,
+    {
+        let (_server, mut v, calls) = connected_view::<V>(version, Fault::None, None).await;
+        charge_2x(&v);
+        let scope = Scope::evse(1, None);
+        let payload = v.stop_event(scope).expect("a transaction runs");
+        v.deferred.send = Some(("TransactionEvent".to_string(), payload, scope));
+        ModuleView::refresh(&mut v).await;
+
+        let calls = received(&calls, 2).await;
+        assert_eq!(names(&calls), ["TransactionEvent", "StatusNotification"]);
+        assert_eq!(calls[0].1["eventType"], "Ended");
+        assert_eq!(calls[1].1["connectorStatus"], "Available");
+    }
+
+    /// OC-R-215 — a stop the operator sends is followed by a `StatusNotification`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_operator_stop_couples_status_notification() {
+        let (_server, mut v, calls) =
+            connected_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, Fault::None, None).await;
+        charge_16(&v);
+        let scope = Scope::connector(1);
+        let payload = v.state_payload("StopTransaction", scope);
+        v.deferred.send = Some(("StopTransaction".to_string(), payload, scope));
+        ModuleView::refresh(&mut v).await;
+
+        let calls = received(&calls, 2).await;
+        assert_eq!(names(&calls), ["StopTransaction", "StatusNotification"]);
+        assert_eq!(calls[1].1["status"], "Available");
+
+        operator_stop_2x::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
+        operator_stop_2x::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1).await;
+    }
+
+    /// OC-R-215 — a stop a script sends is followed by a `StatusNotification`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_script_stop_couples_status_notification() {
+        let (_server, mut v, calls) =
+            connected_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, Fault::None, None).await;
+        charge_16(&v);
+        v.dispatch_lua_action(
+            Scope::connector(1),
+            "StopTransaction",
+            serde_json::json!({}),
+        );
+
+        let calls = received(&calls, 2).await;
+        assert_eq!(names(&calls), ["StopTransaction", "StatusNotification"]);
+        assert_eq!(calls[1].1["status"], "Available");
+
+        let (_server, mut v, calls) =
+            connected_view::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1, Fault::None, None).await;
+        charge_2x(&v);
+        v.dispatch_lua_action(
+            Scope::evse(1, None),
+            "StopTransaction",
+            serde_json::json!({}),
+        );
+
+        let calls = received(&calls, 2).await;
+        assert_eq!(names(&calls), ["TransactionEvent", "StatusNotification"]);
+        assert_eq!(calls[0].1["eventType"], "Ended");
+        assert_eq!(calls[1].1["connectorStatus"], "Available");
+    }
+
+    /// OC-R-215 — a hand-written `Ended` is followed by the connector's current status and leaves
+    /// the transaction running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_handwritten_ended_keeps_transaction_and_reports_status() {
+        let (_server, mut v, calls) =
+            connected_view::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1, Fault::None, None).await;
+        charge_2x(&v);
+        let scope = Scope::evse(1, None);
+        let payload = serde_json::json!({
+            "eventType": "Ended",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "triggerReason": "StopAuthorized",
+            "seqNo": 1,
+            "transactionInfo": { "transactionId": "tx-1" },
+        });
+        v.deferred.send = Some(("TransactionEvent".to_string(), payload, scope));
+        ModuleView::refresh(&mut v).await;
+        received(&calls, 2).await;
+
+        v.dispatch_lua_action(
+            scope,
+            "TransactionEvent",
+            serde_json::json!({ "eventType": "Ended" }),
+        );
+
+        let calls = received(&calls, 4).await;
+        assert_eq!(
+            names(&calls),
+            [
+                "TransactionEvent",
+                "StatusNotification",
+                "TransactionEvent",
+                "StatusNotification"
+            ]
+        );
+        assert_eq!(calls[1].1["connectorStatus"], "Occupied");
+        assert_eq!(calls[2].1["eventType"], "Ended");
+        assert_eq!(calls[3].1["connectorStatus"], "Occupied");
+        with_state_mut(&v.state, |s| {
+            let c = s.connector_mut(1).expect("default connector");
+            assert_eq!(c.transaction_id.as_deref(), Some("tx-1"));
+            assert_eq!(c.status, "Occupied");
+        });
+    }
+
+    async fn failed_operator_stop(fault: Fault, timeout_ms: Option<u64>) {
+        let (_server, mut v, calls) =
+            connected_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, fault, timeout_ms).await;
+        charge_16(&v);
+        let scope = Scope::connector(1);
+        let payload = v.state_payload("StopTransaction", scope);
+        v.deferred.send = Some(("StopTransaction".to_string(), payload, scope));
+        ModuleView::refresh(&mut v).await;
+
+        let calls = received(&calls, 2).await;
+        assert_eq!(names(&calls), ["StopTransaction", "StatusNotification"]);
+        assert_eq!(calls[1].1["status"], "Charging");
+        assert_eq!(tx_16(&v), Some(42));
+    }
+
+    /// OC-E-106 — a rejected stop is still followed by the connector's current status.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_rejected_operator_stop_reports_unchanged_status() {
+        failed_operator_stop(Fault::Reject("StopTransaction"), None).await;
+    }
+
+    /// OC-E-106 — an unanswered stop is still followed by the connector's current status.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_unanswered_operator_stop_reports_unchanged_status() {
+        failed_operator_stop(Fault::NoAnswer("StopTransaction"), Some(200)).await;
+    }
+
     fn scripted_client_view<V: ClientVersion>(
         version: OcppVersion,
         port: u16,
@@ -2143,6 +2374,14 @@ mod tests {
             .into_iter()
             .map(|(_, _, l)| l)
             .collect()
+    }
+
+    /// CL-R-048 — the client view exposes its script log for the headless drain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ut_client_view_exposes_its_script_log() {
+        let v = client_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, 0);
+        let l = v.script_log().expect("client view has a script log");
+        assert!(Arc::ptr_eq(&l, &v.script_log));
     }
 
     /// SC-R-072, SC-R-073, SC-R-075 — an in-place edit leaves the running client sim, its globals
@@ -2188,7 +2427,7 @@ mod tests {
             !script_lines(&v.script_log)
                 .await
                 .iter()
-                .any(|l| l.contains("[lua]")),
+                .any(|l| l.contains("[sim]")),
             "field access errored after the edit"
         );
     }
@@ -2515,7 +2754,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-R-214, OC-R-218 — a script's and an operator's boot answer set the registration status,
+    /// OC-R-225, OC-R-229 — a script's and an operator's boot answer set the registration status,
     /// which is `None` before the first answer and after the connection is gone.
     async fn ut_manual_boot_answer_updates_registration() {
         async fn check<V: ClientVersion>(version: OcppVersion)
@@ -2550,7 +2789,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-R-214, OC-R-060 — a boot sent while the dial is in flight goes out on the connection
+    /// OC-R-225, OC-R-060 — a boot sent while the dial is in flight goes out on the connection
     /// that follows, and its answer sets the registration status and the cadence.
     async fn ut_boot_sent_during_the_dial_is_answered() {
         let csms = BootCsms::default();
@@ -2627,7 +2866,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-R-215 — a running script reads the value the client view shows.
+    /// OC-R-226 — a running script reads the value the client view shows.
     async fn it_script_reads_registration_status() {
         use crate::module::ocpp::client::registration::RegistrationStatus;
         let mut v = scripted_client_view::<ferrowl_ocpp::V1_6>(
@@ -2712,7 +2951,7 @@ mod tests {
         assert_eq!(first["connectorStatus"], "Available");
     }
 
-    /// OC-E-107 — on a 2.x EVSE with several connectors, a script's `StatusNotification` and
+    /// OC-E-114 — on a 2.x EVSE with several connectors, a script's `StatusNotification` and
     /// `MeterValues` for one connector report that connector
     #[test]
     fn ut_script_send_reports_the_named_connector() {
@@ -2768,7 +3007,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-R-210, OC-R-212, OC-R-216, OC-R-218 — with the switch on a station boots once per
+    /// OC-R-221, OC-R-223, OC-R-227, OC-R-229 — with the switch on a station boots once per
     /// connection, and again after the connection returns.
     async fn it_client_boots_after_every_connection() {
         async fn check<V: ClientVersion>(version: OcppVersion)
@@ -2806,7 +3045,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-R-211 — a `Pending` or `Rejected` boot is repeated after the answer's interval.
+    /// OC-R-222 — a `Pending` or `Rejected` boot is repeated after the answer's interval.
     async fn it_client_retries_a_deferred_boot() {
         let csms = BootCsms::default();
         csms.boots.lock().extend([
@@ -2831,7 +3070,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-E-103, OC-E-108 — a refused or unanswered automatic boot leaves the status and is
+    /// OC-E-110, OC-E-108 — a refused or unanswered automatic boot leaves the status and is
     /// repeated after 30 s.
     async fn it_failed_automatic_boot_is_retried_after_30_s() {
         for (reply, timeout_ms) in [(BootReply::Refuse, None), (BootReply::Silent, Some(200))] {
@@ -2849,7 +3088,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-E-103, OC-E-109 — a failed manual boot leaves the status and the time of the next
+    /// OC-E-110, OC-E-109 — a failed manual boot leaves the status and the time of the next
     /// automatic boot.
     async fn it_failed_manual_boot_keeps_the_retry_time() {
         let csms = BootCsms::default();
@@ -2915,7 +3154,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-R-216, OC-R-219 — an edit that switches the automatic boot off restarts the client
+    /// OC-R-227, OC-R-219 — an edit that switches the automatic boot off restarts the client
     /// without a boot, and `:write-device` saves the switch.
     async fn it_edit_switches_the_automatic_boot_off() {
         let csms = BootCsms::default();
@@ -3042,7 +3281,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-R-213, OC-E-106 — after `Accepted` every connector is reported once with its own status,
+    /// OC-R-224, OC-E-113 — after `Accepted` every connector is reported once with its own status,
     /// also each connector of a 2.x EVSE that has several.
     async fn it_accepted_boot_reports_every_connector() {
         assert_status_per_evse_connector::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
@@ -3107,7 +3346,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-R-214, OC-R-220, OC-R-211 — a `Rejected` manual boot stops the heartbeats until the
+    /// OC-R-225, OC-R-220, OC-R-222 — a `Rejected` manual boot stops the heartbeats until the
     /// client's own next boot is accepted.
     async fn it_rejected_manual_boot_stops_heartbeats() {
         let csms = BootCsms::default();
@@ -3141,7 +3380,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    /// OC-R-213, OC-R-219, OC-R-220 — with the switch off heartbeats run without a boot, and an
+    /// OC-R-224, OC-R-219, OC-R-220 — with the switch off heartbeats run without a boot, and an
     /// accepted manual boot reports no connector.
     async fn it_switch_off_keeps_todays_sending() {
         let csms = BootCsms::default();

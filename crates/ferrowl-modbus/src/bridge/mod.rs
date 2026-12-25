@@ -33,7 +33,14 @@ pub struct BridgeConfig {
 /// the relay `Service`, and spawns the upstream link (BR-R-005) over whichever of the two
 /// independent transport axes `config` selects — `Tcp`/`Rtu`/`RtuOverTcp`/`AsciiOverTcp` on
 /// each side (BR-R-004).
-pub async fn run<L>(config: BridgeConfig, log: L) -> Result<JoinHandle<Result<(), Error>>, Error>
+///
+/// `relay_log` receives the bridge's own lines, the downstream link included. `upstream_log`
+/// receives the lines of the upstream-leg server (BR-R-026).
+pub async fn run<L>(
+    config: BridgeConfig,
+    relay_log: L,
+    upstream_log: L,
+) -> Result<JoinHandle<Result<(), Error>>, Error>
 where
     L: LogFn + Clone + Send + Sync + 'static,
 {
@@ -51,35 +58,42 @@ where
         ($down:expr, |$service:ident| $upstream_call:expr) => {
             match $down {
                 Tcp(down) => {
-                    let downstream = downstream_tcp::spawn(down, log.clone());
+                    let downstream = downstream_tcp::spawn(down, relay_log.clone());
                     let $service = service::BridgeService::new(
                         downstream.into_handle(),
                         unit_filter,
-                        log.clone(),
+                        relay_log.clone(),
+                        upstream_log.clone(),
                     );
                     $upstream_call
                 }
                 Rtu(down) => {
-                    let downstream = downstream_rtu::spawn(down, log.clone());
-                    let $service =
-                        service::BridgeService::new(downstream, unit_filter, log.clone());
+                    let downstream = downstream_rtu::spawn(down, relay_log.clone());
+                    let $service = service::BridgeService::new(
+                        downstream,
+                        unit_filter,
+                        relay_log.clone(),
+                        upstream_log.clone(),
+                    );
                     $upstream_call
                 }
                 RtuOverTcp(down) => {
-                    let downstream = downstream_rtu_over_tcp::spawn(down, log.clone());
+                    let downstream = downstream_rtu_over_tcp::spawn(down, relay_log.clone());
                     let $service = service::BridgeService::new(
                         downstream.into_handle(),
                         unit_filter,
-                        log.clone(),
+                        relay_log.clone(),
+                        upstream_log.clone(),
                     );
                     $upstream_call
                 }
                 AsciiOverTcp(down) => {
-                    let downstream = downstream_ascii_over_tcp::spawn(down, log.clone());
+                    let downstream = downstream_ascii_over_tcp::spawn(down, relay_log.clone());
                     let $service = service::BridgeService::new(
                         downstream.into_handle(),
                         unit_filter,
-                        log.clone(),
+                        relay_log.clone(),
+                        upstream_log.clone(),
                     );
                     $upstream_call
                 }
@@ -90,7 +104,9 @@ where
     match config.upstream.kind {
         Tcp(up) => {
             with_downstream_service!(config.downstream.kind, |service| upstream_tcp::run(
-                &up, service, log
+                &up,
+                service,
+                upstream_log
             )
             .await)
         }
@@ -102,13 +118,18 @@ where
         }
         RtuOverTcp(up) => {
             with_downstream_service!(config.downstream.kind, |service| {
-                upstream_tcp::run_framed::<rust_modbus::RtuOverTcp, _, _, _>(&up, service, log)
-                    .await
+                upstream_tcp::run_framed::<rust_modbus::RtuOverTcp, _, _, _>(
+                    &up,
+                    service,
+                    upstream_log,
+                )
+                .await
             })
         }
         AsciiOverTcp(up) => {
             with_downstream_service!(config.downstream.kind, |service| {
-                upstream_tcp::run_framed::<rust_modbus::Ascii, _, _, _>(&up, service, log).await
+                upstream_tcp::run_framed::<rust_modbus::Ascii, _, _, _>(&up, service, upstream_log)
+                    .await
             })
         }
     }
@@ -218,7 +239,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn it_bridge_run_wires_tcp_upstream_rtu_downstream() {
         let downstream = duplex_downstream(RegisterValue(11), sink());
-        let service = BridgeService::new(downstream, None, sink());
+        let service = BridgeService::new(downstream, None, sink(), sink());
 
         let upstream_port = reserve_tcp_port().release();
         let _upstream = upstream_tcp::run(&tcp_config(upstream_port), service, sink())
@@ -278,7 +299,7 @@ mod tests {
 
         let downstream = downstream_tcp::spawn(tcp_config(downstream_port), sink());
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let service = BridgeService::new(downstream.into_handle(), None, sink());
+        let service = BridgeService::new(downstream.into_handle(), None, sink(), sink());
 
         let (server_end, client_end) = tokio::io::duplex(256);
         let modbus = ModbusServer::new(service);
@@ -303,7 +324,7 @@ mod tests {
     #[tokio::test]
     async fn it_bridge_run_wires_rtu_upstream_rtu_downstream() {
         let downstream = duplex_downstream(RegisterValue(33), sink());
-        let service = BridgeService::new(downstream, None, sink());
+        let service = BridgeService::new(downstream, None, sink(), sink());
 
         let (server_end, client_end) = tokio::io::duplex(256);
         let modbus = ModbusServer::new(service);

@@ -3,6 +3,7 @@
 //! to 2.0.1 (`v2_0_1/inbound.rs`), typed over `rust_ocpp::v2_1`; the two are deliberate near-copies
 //! because their request/response types are distinct, and full compile-time typing is preferred
 //! over sharing the bodies through an untyped `serde_json::Value`.
+//! Only the meter samples of a stop report come from JSON, the connector's `meter_value_json`.
 
 use std::sync::Arc;
 
@@ -10,25 +11,31 @@ use parking_lot::RwLock;
 
 use ferrowl_ocpp::v2_1::datatypes::get_variable_result::GetVariableResultType;
 use ferrowl_ocpp::v2_1::datatypes::set_variable_result::SetVariableResultType;
+use ferrowl_ocpp::v2_1::datatypes::transaction::TransactionType;
 use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType;
 use ferrowl_ocpp::v2_1::enumerations::charging_profile_status::ChargingProfileStatusEnumType;
 use ferrowl_ocpp::v2_1::enumerations::charging_rate_unit::ChargingRateUnitEnumType;
 use ferrowl_ocpp::v2_1::enumerations::get_variable_status::GetVariableStatusEnumType;
 use ferrowl_ocpp::v2_1::enumerations::operational_status::OperationalStatusEnumType;
+use ferrowl_ocpp::v2_1::enumerations::reason::ReasonEnumType;
 use ferrowl_ocpp::v2_1::enumerations::reset_status::ResetStatusEnumType;
 use ferrowl_ocpp::v2_1::enumerations::set_variable_status::SetVariableStatusEnumType;
+use ferrowl_ocpp::v2_1::enumerations::transaction_event::TransactionEventEnumType;
+use ferrowl_ocpp::v2_1::enumerations::trigger_reason::TriggerReasonEnumType;
 use ferrowl_ocpp::v2_1::messages::get_variables::GetVariablesResponse;
 use ferrowl_ocpp::v2_1::messages::reset::ResetResponse;
 use ferrowl_ocpp::v2_1::messages::set_charging_profile::SetChargingProfileResponse;
 use ferrowl_ocpp::v2_1::messages::set_variables::SetVariablesResponse;
+use ferrowl_ocpp::v2_1::messages::transaction_event::TransactionEventRequest;
 use ferrowl_ocpp::{Action21, CallError, CallErrorCode, Response21, V2_1, Version};
 
-use crate::module::ocpp::client::backend::OcppSender;
+use crate::module::ocpp::client::backend::{OcppSender, StopReport, rfc3339_now};
 use crate::module::ocpp::client::config::ConfigKey;
 use crate::module::ocpp::client::handler::Inbound;
-use crate::module::ocpp::client::v2_0_1::state::{ChargingState, CsState};
+use crate::module::ocpp::client::v2_0_1::state::{ChargingState, ConnectorState, CsState};
 use crate::module::ocpp::client::v2_common::clear_limit_by_purpose;
 use crate::module::ocpp::lock::{with_state, with_state_mut};
+use crate::module::ocpp::scope::Scope;
 
 /// The wire name of a charging-profile purpose, for the log context string.
 fn purpose_str(p: &ChargingProfilePurposeEnumType) -> &'static str {
@@ -43,11 +50,43 @@ fn purpose_str(p: &ChargingProfilePurposeEnumType) -> &'static str {
     }
 }
 
+/// Ends the connector's transaction, if any, and builds its stop report from the meter reading
+/// before that.
+fn stop_report(
+    c: &mut ConnectorState,
+    trigger_reason: TriggerReasonEnumType,
+    stopped_reason: ReasonEnumType,
+) -> Option<StopReport<V2_1>> {
+    c.transaction_id.as_ref()?;
+    let seq_no = u32::try_from(c.next_seq()).unwrap_or_default();
+    let meter_value = serde_json::from_value(c.meter_value_json()).ok();
+    let transaction_id = c.end_tx()?;
+    Some(StopReport {
+        scope: Scope::evse(c.evse_id, None),
+        connector_id: c.connector_id,
+        stop: Action21::TransactionEvent(Box::new(TransactionEventRequest {
+            event_type: TransactionEventEnumType::Ended,
+            meter_value,
+            seq_no,
+            timestamp: rfc3339_now().parse().expect("rfc3339_now returns RFC 3339"),
+            trigger_reason,
+            transaction_info: TransactionType {
+                charging_state: Some(c.charging_state.into()),
+                stopped_reason: Some(stopped_reason),
+                transaction_id,
+                ..Default::default()
+            },
+            ..Default::default()
+        })),
+    })
+}
+
 impl Inbound for V2_1 {
     fn respond(
         state: &Arc<RwLock<CsState>>,
         sender: &OcppSender<V2_1>,
         action: &Action21,
+        stops: &mut Vec<StopReport<V2_1>>,
     ) -> (Result<Response21, CallError>, String) {
         match action {
             Action21::GetVariables(req) => with_state(state, |s| {
@@ -117,10 +156,20 @@ impl Inbound for V2_1 {
                     "variables updated".to_string(),
                 )
             }),
-            Action21::Reset(_) => with_state_mut(state, |s| {
-                for c in &mut s.connectors {
+            // OC-E-103: the reset type is ignored, every type ends the transaction at once.
+            Action21::Reset(req) => with_state_mut(state, |s| {
+                let evse = req.evse_id.map(i64::from).filter(|&e| e != 0);
+                for c in s
+                    .connectors
+                    .iter_mut()
+                    .filter(|c| evse.is_none_or(|e| c.evse_id == e))
+                {
+                    stops.extend(stop_report(
+                        c,
+                        TriggerReasonEnumType::ResetCommand,
+                        ReasonEnumType::ImmediateReset,
+                    ));
                     c.status = "Available".to_string();
-                    c.transaction_id = None;
                     c.session_energy = 0.0;
                     c.charging_state = ChargingState::Idle;
                 }
@@ -333,10 +382,11 @@ impl Inbound for V2_1 {
                         .find(|c| c.transaction_id.as_deref() == Some(tx.as_str()))
                     {
                         Some(c) => {
-                            c.transaction_id = None;
-                            c.limit = None;
-                            c.status = "Available".to_string();
-                            c.charging_state = ChargingState::Idle;
+                            stops.extend(stop_report(
+                                c,
+                                TriggerReasonEnumType::RemoteStop,
+                                ReasonEnumType::Remote,
+                            ));
                             format!("stopped tx {tx} on evse {}", c.evse_id)
                         }
                         None => format!("no active tx {tx}"),

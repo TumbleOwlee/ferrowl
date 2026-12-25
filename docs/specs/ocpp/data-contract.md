@@ -125,7 +125,7 @@ State split by level, shared between the view, the inbound handler, and the Lua 
 | configuration / variable store | — | list of `(key, value, readonly)`; answers `GetConfiguration` (1.6) / `GetVariables` (2.x), mutated by `ChangeConfiguration` / `SetVariables`. Seeded from the device config, or the version's built-in defaults when empty | OC-R-057, OC-R-066 |
 | heartbeat interval | — | seconds, from the CSMS's latest `Accepted` `BootNotification` response. Unset until then | OC-R-057, OC-R-060 |
 | reservation | `Reserved RFID`, `Reservation ID` | id tag + reservation id of a charge-point-wide reservation | OC-R-057, SC-R-085 |
-| registration status | `Registration Status` | `Accepted`, `Pending` or `Rejected` from the latest `BootNotification` answer on the current connection, `None` without one. Read-only | OC-R-214, OC-R-215, OC-R-218, SC-R-085 |
+| registration status | `Registration Status` | `Accepted`, `Pending` or `Rejected` from the latest `BootNotification` answer on the current connection, `None` without one. Read-only | OC-R-225, OC-R-226, OC-R-229, SC-R-085 |
 | connectors | — | one or more connector states | OC-R-057 |
 
 ### Connector level

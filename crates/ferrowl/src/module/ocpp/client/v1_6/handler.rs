@@ -4,6 +4,7 @@
 //! CancelReservation (matched by reservationId), ChangeAvailability (status), Remote Start/Stop
 //! (transaction), SetChargingProfile / ClearChargingProfile (limit), UnlockConnector. Every other
 //! inbound Call is default-accepted (see `UNHANDLED.md`). Each inbound Call and our reply are recorded.
+//! A Remote Stop or Reset also reports each transaction it ends to the CSMS.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -12,18 +13,22 @@ use std::time::Instant;
 
 use parking_lot::RwLock;
 
-use ferrowl_ocpp::cs::CsActionHandler;
+use ferrowl_ocpp::cs::{CsActionHandler, FollowUp};
 use ferrowl_ocpp::v1_6::messages::change_configuration::ChangeConfigurationResponse;
 use ferrowl_ocpp::v1_6::messages::get_configuration::GetConfigurationResponse;
 use ferrowl_ocpp::v1_6::messages::reset::ResetResponse;
 use ferrowl_ocpp::v1_6::messages::set_charging_profile::SetChargingProfileResponse;
+use ferrowl_ocpp::v1_6::messages::stop_transaction::StopTransactionRequest;
 use ferrowl_ocpp::v1_6::types::{
-    AvailabilityType, ChargingProfileStatus, ConfigurationStatus, KeyValue, ResetResponseStatus,
+    AvailabilityType, ChargingProfileStatus, ConfigurationStatus, KeyValue, Reason,
+    ResetRequestStatus, ResetResponseStatus,
 };
 use ferrowl_ocpp::{Action16, CallError, CallErrorCode, Response16, V1_6, Version};
 
-use crate::module::ocpp::client::backend::{Dir, Messages, OcppMessage, OcppSender, push_capped};
-use crate::module::ocpp::client::v1_6::state::CsState;
+use crate::module::ocpp::client::backend::{
+    Dir, Messages, OcppMessage, OcppSender, StopReport, push_capped, rfc3339_now, send_stop_reports,
+};
+use crate::module::ocpp::client::v1_6::state::{ConnectorState, CsState};
 use crate::module::ocpp::lock::HasState;
 use crate::module::ocpp::scope::Scope;
 use crate::module::ocpp::wire_log::{encode_action_or_log, encode_response_or_log};
@@ -39,7 +44,7 @@ fn inbound_scope(request: &serde_json::Value) -> Scope {
 
 /// Clear the per-purpose charge limit a ClearChargingProfile targets: the field matching `purpose`,
 /// or every per-purpose limit when no purpose criterion is given. An unknown purpose clears nothing.
-fn clear_limit_by_purpose(c: &mut super::state::ConnectorState, purpose: Option<&str>) {
+fn clear_limit_by_purpose(c: &mut ConnectorState, purpose: Option<&str>) {
     match purpose {
         Some("TxProfile") => c.limit = None,
         Some("TxDefaultProfile") => c.default_limit = None,
@@ -51,6 +56,26 @@ fn clear_limit_by_purpose(c: &mut super::state::ConnectorState, purpose: Option<
             c.max_limit = None;
         }
     }
+}
+
+/// Ends the connector's transaction, if any, and builds its stop report from the meter reading
+/// before that.
+fn stop_report(c: &mut ConnectorState, reason: Reason) -> Option<StopReport<V1_6>> {
+    c.transaction_id?;
+    let meter_stop = i32::try_from(c.meter_wh()).unwrap_or(i32::MAX);
+    let tx = c.end_tx()?;
+    Some(StopReport {
+        scope: Scope::connector(c.connector_id),
+        connector_id: c.connector_id,
+        stop: Action16::StopTransaction(Box::new(StopTransactionRequest {
+            id_tag: None,
+            meter_stop,
+            timestamp: rfc3339_now().parse().expect("rfc3339_now returns RFC 3339"),
+            transaction_id: tx as i32,
+            reason: Some(reason),
+            transaction_data: None,
+        })),
+    })
 }
 
 /// A top-level `connectorId` that this charging station does not have, if any. Connector `0` is the
@@ -100,7 +125,11 @@ impl HasState for CsStateHandler {
 
 impl CsStateHandler {
     /// Build the response for an inbound action from state (or default-accept), and a log context.
-    fn respond(&self, action: &Action16) -> (Result<Response16, CallError>, String) {
+    fn respond(
+        &self,
+        action: &Action16,
+        stops: &mut Vec<StopReport<V1_6>>,
+    ) -> (Result<Response16, CallError>, String) {
         match action {
             Action16::GetConfiguration(req) => self.with_state(|state| {
                 let wanted = req.key.as_deref();
@@ -149,19 +178,25 @@ impl CsStateHandler {
                     format!("{} = {}", req.key, req.value),
                 )
             }),
-            Action16::Reset(_) => self.with_state_mut(|state| {
-                for c in &mut state.connectors {
-                    c.status = "Available".to_string();
-                    c.transaction_id = None;
-                    c.session_energy = 0.0;
-                }
-                (
-                    Ok(Response16::Reset(Box::new(ResetResponse {
-                        status: ResetResponseStatus::Accepted,
-                    }))),
-                    "state reset".to_string(),
-                )
-            }),
+            Action16::Reset(req) => {
+                let reason = match req.kind {
+                    ResetRequestStatus::Hard => Reason::HardReset,
+                    ResetRequestStatus::Soft => Reason::SoftReset,
+                };
+                self.with_state_mut(|state| {
+                    for c in &mut state.connectors {
+                        stops.extend(stop_report(c, reason.clone()));
+                        c.status = "Available".to_string();
+                        c.session_energy = 0.0;
+                    }
+                    (
+                        Ok(Response16::Reset(Box::new(ResetResponse {
+                            status: ResetResponseStatus::Accepted,
+                        }))),
+                        "state reset".to_string(),
+                    )
+                })
+            }
             Action16::SetChargingProfile(req) => {
                 let json = encode_action_or_log::<V1_6>(action);
                 let profile = &json["csChargingProfiles"];
@@ -351,9 +386,7 @@ impl CsStateHandler {
                         .find(|c| c.transaction_id == Some(tx))
                     {
                         Some(c) => {
-                            c.transaction_id = None;
-                            c.limit = None;
-                            c.status = "Available".to_string();
+                            stops.extend(stop_report(c, Reason::Remote));
                             format!("stopped tx {tx} on connector {}", c.connector_id)
                         }
                         None => format!("no active tx {tx}"),
@@ -416,12 +449,21 @@ impl CsActionHandler<V1_6> for CsStateHandler {
         &self,
         action: Action16,
     ) -> impl Future<Output = Result<Response16, CallError>> + Send {
+        let answer = self.handle_call_with_follow_up(action);
+        async move { answer.await.0 }
+    }
+
+    fn handle_call_with_follow_up(
+        &self,
+        action: Action16,
+    ) -> impl Future<Output = (Result<Response16, CallError>, Option<FollowUp>)> + Send {
         let name = V1_6::action_name(&action).to_string();
         let request = encode_action_or_log::<V1_6>(&action);
         // Reject Calls targeting a connector this station does not have. `with_state` drops the
         // read guard before `respond()` runs (which takes its own write lock) — holding both
         // deadlocks.
         let unknown = self.with_state(|s| unknown_connector(&request, s));
+        let mut stops = Vec::new();
         let (result, context) = match unknown {
             Some(id) => (
                 Err(CallError::new(
@@ -430,7 +472,7 @@ impl CsActionHandler<V1_6> for CsStateHandler {
                 )),
                 format!("unknown connector {id}"),
             ),
-            None => self.respond(&action),
+            None => self.respond(&action, &mut stops),
         };
         let reply_payload = match &result {
             Ok(resp) => encode_response_or_log::<V1_6>(resp),
@@ -439,6 +481,13 @@ impl CsActionHandler<V1_6> for CsStateHandler {
         let ok = result.is_ok();
         let scope = inbound_scope(&request);
         let messages = self.messages.clone();
+        let follow_up = (!stops.is_empty()).then(|| {
+            Box::pin(send_stop_reports(
+                self.sender.clone(),
+                self.state.clone(),
+                stops,
+            )) as FollowUp
+        });
         async move {
             // Record the inbound Call, then our reply, both tagged with the connector scope.
             let mut guard = messages.write().await;
@@ -458,7 +507,7 @@ impl CsActionHandler<V1_6> for CsStateHandler {
                 OcppMessage::new_scoped(scope, Dir::Out, name, reply_payload, Some(ok), context),
             );
             drop(guard);
-            result
+            (result, follow_up)
         }
     }
 
@@ -493,6 +542,7 @@ fn key_value(c: &super::state::ConfigKey) -> KeyValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::module::ocpp::client::backend::testing::{Calls, Fault, start_csms};
     use ferrowl_test_support::wait_until;
     use serde_json::json;
 
@@ -559,7 +609,10 @@ mod tests {
     /// Build an action, drive it through `respond`, and assert it was accepted.
     fn drive(h: &CsStateHandler, name: &str, payload: serde_json::Value) {
         let action = V1_6::decode_call(name, payload).expect("action decodes");
-        assert!(h.respond(&action).0.is_ok(), "{name} rejected");
+        assert!(
+            h.respond(&action, &mut Vec::new()).0.is_ok(),
+            "{name} rejected"
+        );
     }
 
     fn two_connectors() -> CsState {
@@ -720,6 +773,7 @@ mod tests {
     async fn connected_client(
         server: &ferrowl_ocpp::csms::Server<V1_6>,
         state: Arc<RwLock<CsState>>,
+        timeout_ms: Option<u64>,
     ) -> crate::module::ocpp::client::backend::OcppClient<V1_6> {
         use crate::module::ocpp::client::backend::OcppClient;
         use crate::module::ocpp::config::device::OcppDeviceConfig;
@@ -740,7 +794,7 @@ mod tests {
             ip: "127.0.0.1".into(),
             port: addr.port(),
             path: String::new(),
-            timeout_ms: None,
+            timeout_ms,
             reconnect: None,
             auto_boot: None,
             security: Default::default(),
@@ -780,7 +834,7 @@ mod tests {
         let notify = Arc::new(tokio::sync::Notify::new());
         let server = start_server(calls.clone(), notify.clone()).await;
         let state = Arc::new(RwLock::new(two_connectors()));
-        let mut client = connected_client(&server, state.clone()).await;
+        let mut client = connected_client(&server, state.clone(), None).await;
 
         let conn = wait_until(
             "CS connection",
@@ -838,7 +892,7 @@ mod tests {
         let notify = Arc::new(tokio::sync::Notify::new());
         let server = start_server(calls.clone(), notify.clone()).await;
         let state = Arc::new(RwLock::new(two_connectors()));
-        let mut client = connected_client(&server, state.clone()).await;
+        let mut client = connected_client(&server, state.clone(), None).await;
 
         let conn = wait_until(
             "CS connection",
@@ -921,7 +975,7 @@ mod tests {
         .await
         .expect("server failed to bind");
         let state = Arc::new(RwLock::new(two_connectors()));
-        let mut client = connected_client(&server, state.clone()).await;
+        let mut client = connected_client(&server, state.clone(), None).await;
 
         let conn = wait_until(
             "CS connection",
@@ -1025,7 +1079,11 @@ mod tests {
         let h = handler_with(two_connectors());
         let action = V1_6::decode_call("SetChargingProfile", set_profile("TxProfile", 11, 16.0))
             .expect("action decodes");
-        match h.respond(&action).0.expect("response built") {
+        match h
+            .respond(&action, &mut Vec::new())
+            .0
+            .expect("response built")
+        {
             Response16::SetChargingProfile(r) => {
                 assert_eq!(r.status, ChargingProfileStatus::Rejected)
             }
@@ -1075,5 +1133,251 @@ mod tests {
         assert_eq!(c.limit, None, "TxProfile limit cleared on stop");
         assert_eq!(c.default_limit, Some(10.0), "default limit persists");
         assert_eq!(c.max_limit, Some(32.0), "max limit persists");
+    }
+
+    /// A state whose connectors 1 to 3 read 12.5, 7 and 3 kWh. Each named one holds a transaction
+    /// with its ID and a transaction-scoped limit.
+    fn three_connectors(live: &[(i64, i64)]) -> CsState {
+        let mut s = two_connectors();
+        s.add_connector(3);
+        for (id, energy) in [(1, 12.5), (2, 7.0), (3, 3.0)] {
+            let c = s.connector_mut(id).expect("connector exists");
+            c.total_energy = energy;
+            c.session_energy = 1.5;
+            c.status = "Charging".to_string();
+        }
+        for &(id, tx) in live {
+            let c = s.connector_mut(id).expect("connector exists");
+            c.transaction_id = Some(tx);
+            c.limit = Some(16.0);
+        }
+        s
+    }
+
+    /// Drive `name` through `respond` and return each stop report as connector, scope and payload.
+    fn reports(
+        h: &CsStateHandler,
+        name: &str,
+        payload: serde_json::Value,
+    ) -> Vec<(i64, Scope, serde_json::Value)> {
+        let action = V1_6::decode_call(name, payload).expect("action decodes");
+        let mut stops = Vec::new();
+        assert!(h.respond(&action, &mut stops).0.is_ok(), "{name} rejected");
+        stops
+            .into_iter()
+            .map(|r| {
+                assert_eq!(V1_6::action_name(&r.stop), "StopTransaction");
+                let payload = V1_6::encode_action(&r.stop).expect("stop encodes");
+                (r.connector_id, r.scope, payload)
+            })
+            .collect()
+    }
+
+    /// Assert a stop report's wire fields.
+    fn assert_stop(payload: &serde_json::Value, tx: i64, meter_stop: i64, reason: &str) {
+        assert_eq!(payload["transactionId"], tx);
+        assert_eq!(payload["meterStop"], meter_stop);
+        assert_eq!(payload["reason"], reason);
+        assert!(payload.get("idTag").is_none(), "{payload}");
+    }
+
+    #[test]
+    /// OC-R-210, OC-R-212, OC-R-214, OC-R-218 — a remote stop reports the ended transaction with
+    /// its ID, the meter reading, the reason `Remote` and no ID token.
+    fn ut_remote_stop_reports_the_transaction() {
+        let h = handler_with(three_connectors(&[(1, 42)]));
+        let stops = reports(&h, "RemoteStopTransaction", json!({ "transactionId": 42 }));
+        assert_eq!(stops.len(), 1);
+        assert_eq!((stops[0].0, stops[0].1), (1, Scope::connector(1)));
+        assert_stop(&stops[0].2, 42, 12_500, "Remote");
+    }
+
+    #[test]
+    /// OC-R-071, OC-R-072, OC-R-211, OC-R-212, OC-R-214, OC-R-218, OC-E-104 — a reset reports each
+    /// live transaction with the reason of its type and the meter reading from before the reset,
+    /// reports nothing for an idle connector, and resets every connector.
+    fn ut_reset_reports_each_live_transaction() {
+        for (kind, reason) in [("Soft", "SoftReset"), ("Hard", "HardReset")] {
+            let h = handler_with(three_connectors(&[(1, 41), (2, 42)]));
+            let stops = reports(&h, "Reset", json!({ "type": kind }));
+            assert_eq!(stops.len(), 2, "{kind}");
+            assert_eq!((stops[0].0, stops[0].1), (1, Scope::connector(1)));
+            assert_eq!((stops[1].0, stops[1].1), (2, Scope::connector(2)));
+            assert_stop(&stops[0].2, 41, 12_500, reason);
+            assert_stop(&stops[1].2, 42, 7_000, reason);
+            let st = h.state.read();
+            for c in &st.connectors {
+                assert_eq!(c.status, "Available");
+                assert_eq!(c.session_energy, 0.0);
+                assert_eq!(c.transaction_id, None);
+                assert_eq!(c.limit, None);
+            }
+        }
+    }
+
+    #[test]
+    /// OC-E-074 — a remote stop for a transaction that is not live succeeds and reports nothing.
+    fn ut_remote_stop_of_unknown_transaction_reports_nothing() {
+        let h = handler_with(three_connectors(&[(1, 42)]));
+        let stops = reports(&h, "RemoteStopTransaction", json!({ "transactionId": 7 }));
+        assert!(stops.is_empty());
+        assert_eq!(
+            h.state.read().connector(1).unwrap().transaction_id,
+            Some(42)
+        );
+    }
+
+    #[tokio::test]
+    /// OC-E-105 — a follow-up dropped before it runs leaves the transaction cleared and sends no
+    /// stop message.
+    async fn ut_dropped_follow_up_leaves_transaction_cleared() {
+        let messages = Arc::new(tokio::sync::RwLock::new(Vec::<OcppMessage>::new()));
+        let state = Arc::new(RwLock::new(three_connectors(&[(1, 42)])));
+        let handler = CsStateHandler::new(
+            Arc::new(AtomicBool::new(false)),
+            messages.clone(),
+            state.clone(),
+            OcppSender::<V1_6>::detached(messages.clone()),
+        );
+        let action = V1_6::decode_call("RemoteStopTransaction", json!({ "transactionId": 42 }))
+            .expect("action decodes");
+        let (answer, follow_up) = handler.handle_call_with_follow_up(action).await;
+        assert!(answer.is_ok());
+        drop(follow_up.expect("a follow-up for the ended transaction"));
+        assert_eq!(state.read().connector(1).unwrap().transaction_id, None);
+        assert!(
+            messages
+                .read()
+                .await
+                .iter()
+                .all(|m| m.name != "StopTransaction")
+        );
+    }
+
+    /// Start a recording CSMS and a client over `state`, deliver `action` to the client, and wait
+    /// for `expected` Calls from it.
+    async fn calls_after(
+        state: CsState,
+        action: Action16,
+        fault: Fault,
+        timeout_ms: Option<u64>,
+        expected: usize,
+    ) -> (Response16, Vec<(String, serde_json::Value)>) {
+        let calls = Calls::default();
+        let server = start_csms::<V1_6>(calls.clone(), fault).await;
+        let mut client = connected_client(&server, Arc::new(RwLock::new(state)), timeout_ms).await;
+        let conn = wait_until(
+            "CS connection",
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(10),
+            || server.registry().connection_ids().first().copied(),
+        )
+        .await;
+        let response = server.call(conn, action).await.expect("call failed");
+        wait_until(
+            "the client's Calls",
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(10),
+            || (calls.lock().len() >= expected).then_some(()),
+        )
+        .await;
+        // Lets a surplus Call arrive before the assertions.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let seen = calls.lock().clone();
+        client.stop().await.expect("client stop");
+        server.terminate().await.expect("server terminate");
+        (response, seen)
+    }
+
+    fn remote_stop(tx: i64) -> Action16 {
+        V1_6::decode_call("RemoteStopTransaction", json!({ "transactionId": tx }))
+            .expect("action decodes")
+    }
+
+    fn names(calls: &[(String, serde_json::Value)]) -> Vec<&str> {
+        calls.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    fn assert_available(call: &(String, serde_json::Value), connector: i64) {
+        assert_eq!(call.0, "StatusNotification");
+        assert_eq!(call.1["connectorId"], connector);
+        assert_eq!(call.1["status"], "Available");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-210, OC-R-212, OC-R-214, OC-R-215, OC-R-218 — the CSMS receives the `StopTransaction`
+    /// of a remote stop, then the connector's `StatusNotification`.
+    async fn it_remote_stop_is_reported_to_the_csms() {
+        let (response, calls) = calls_after(
+            three_connectors(&[(1, 42)]),
+            remote_stop(42),
+            Fault::None,
+            None,
+            2,
+        )
+        .await;
+        let response = V1_6::encode_response(&response).expect("response encodes");
+        assert_eq!(response["status"], "Accepted");
+        assert_eq!(names(&calls), ["StopTransaction", "StatusNotification"]);
+        assert_stop(&calls[0].1, 42, 12_500, "Remote");
+        assert_available(&calls[1], 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-211, OC-R-212, OC-R-214, OC-R-215, OC-E-104 — a reset reports each live transaction
+    /// followed by its connector's `StatusNotification`, and nothing for an idle connector.
+    async fn it_reset_is_reported_per_transaction() {
+        let reset = V1_6::decode_call("Reset", json!({ "type": "Hard" })).expect("action decodes");
+        let (_, calls) = calls_after(
+            three_connectors(&[(1, 41), (2, 42)]),
+            reset,
+            Fault::None,
+            None,
+            4,
+        )
+        .await;
+        assert_eq!(
+            names(&calls),
+            [
+                "StopTransaction",
+                "StatusNotification",
+                "StopTransaction",
+                "StatusNotification"
+            ]
+        );
+        assert_stop(&calls[0].1, 41, 12_500, "HardReset");
+        assert_available(&calls[1], 1);
+        assert_stop(&calls[2].1, 42, 7_000, "HardReset");
+        assert_available(&calls[3], 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-215, OC-E-106 — a rejected stop message is still followed by the status.
+    async fn it_rejected_stop_is_followed_by_a_status() {
+        let (_, calls) = calls_after(
+            three_connectors(&[(1, 42)]),
+            remote_stop(42),
+            Fault::Reject("StopTransaction"),
+            None,
+            2,
+        )
+        .await;
+        assert_eq!(names(&calls), ["StopTransaction", "StatusNotification"]);
+        assert_available(&calls[1], 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-215, OC-E-106 — a stop message the CSMS never answers is still followed by the status.
+    async fn it_unanswered_stop_is_followed_by_a_status() {
+        let (_, calls) = calls_after(
+            three_connectors(&[(1, 42)]),
+            remote_stop(42),
+            Fault::NoAnswer("StopTransaction"),
+            Some(200),
+            2,
+        )
+        .await;
+        assert_eq!(names(&calls), ["StopTransaction", "StatusNotification"]);
+        assert_available(&calls[1], 1);
     }
 }

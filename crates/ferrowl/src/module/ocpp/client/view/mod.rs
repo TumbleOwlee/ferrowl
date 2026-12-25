@@ -39,7 +39,7 @@ use ferrowl_ocpp::Version;
 use ferrowl_ocpp::cs::CsActionHandler;
 
 use crate::app::LogRing;
-use crate::config::script::{OcppTrigger, ScriptList};
+use crate::config::script::{OcppTrigger, ScriptDef, ScriptList};
 use crate::dialog::scripts::ScriptDialog;
 use crate::module::ocpp::action_dialog::ActionDialog;
 use crate::module::ocpp::client::backend::{
@@ -192,6 +192,10 @@ pub trait ClientVersion: Version + Sized + 'static {
 
     /// Build the request payload for a state-driven action from state and `scope`.
     fn state_payload(s: &Self::Cs, name: &str, scope: Scope) -> serde_json::Value;
+
+    /// The `StatusNotification` payload for the connector with this ID. `None` when no connector
+    /// has it any more.
+    fn connector_status_payload(s: &Self::Cs, connector_id: i64) -> Option<serde_json::Value>;
 
     /// Build a `TransactionEvent(Started)` for `scope`, minting a tx id (2.0.1 only).
     fn start_event(_s: &mut Self::Cs, _scope: Scope) -> serde_json::Value {
@@ -655,12 +659,12 @@ impl<V: ClientVersion> ClientView<V> {
         }
     }
 
-    fn enabled_scripts(&self) -> Vec<(String, String)> {
+    fn enabled_scripts(&self) -> Vec<ScriptDef<OcppTrigger>> {
         self.device
             .scripts
             .iter()
             .filter(|s| s.enabled)
-            .map(|s| (s.name.clone(), s.code.clone()))
+            .cloned()
             .collect()
     }
 }
@@ -719,6 +723,10 @@ impl<V: ClientVersion> ModuleView for ClientView<V> {
 
     fn log(&self) -> SharedLog {
         self.log.clone()
+    }
+
+    fn script_log(&self) -> Option<SharedLog> {
+        Some(self.script_log.clone())
     }
 
     fn clone_setup(&self, name: &str) -> Box<dyn SetupView> {

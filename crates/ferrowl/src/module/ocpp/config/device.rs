@@ -136,15 +136,16 @@ pub struct OcppDeviceConfig {
     /// (OC-R-083). `None` falls back to the default (on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect: Option<bool>,
-    /// Send `BootNotification` automatically after each connection (OC-R-210). `None` = on.
+    /// Send `BootNotification` automatically after each connection (OC-R-221). `None` = on.
     /// Ignored for the server role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_boot: Option<bool>,
-    /// Lua simulation scripts (run every ~100ms while enabled; client role only).
+    /// Lua simulation scripts of either role. An enabled script runs each sim cycle, or on its
+    /// own period with an interval trigger.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<ScriptDef<OcppTrigger>>,
-    /// Script sim cycle interval in seconds — the period `refresh_all` is called on the sim
-    /// thread. Older device config files without this field load as the default (1.0s).
+    /// Script sim cycle interval in seconds. Older device config files without this field load
+    /// as the default (1.0s).
     #[serde(default = "default_script_interval")]
     pub script_interval: f64,
     /// Live log-file sink base set via `:log <file>`, for this run only; `None` disables file
@@ -216,11 +217,6 @@ fn default_script_interval() -> f64 {
     1.0
 }
 
-/// Floor for the script sim cycle: below this, a Lua script would busy-loop the sim thread with
-/// no benefit (register I/O and Lua execution themselves take real time). Well under the old
-/// fixed 1s device-poll-derived floor this replaces, so genuinely fast cycles are still possible.
-const MIN_SCRIPT_INTERVAL_SECS: f64 = 0.05;
-
 impl OcppDeviceConfig {
     /// Assemble a device config from a runtime spec, carrying the given scripts. Used when a
     /// setup/edit dialog supplies version/role/timeout and the scripts are preserved separately.
@@ -258,7 +254,7 @@ impl OcppDeviceConfig {
         crate::config::sanitize_interval_secs(
             self.script_interval,
             default_script_interval(),
-            MIN_SCRIPT_INTERVAL_SECS,
+            crate::config::MIN_SCRIPT_INTERVAL_SECS,
         )
     }
 }
@@ -673,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-081, OC-R-216 — the device config carries the module's Lua scripts (not the session
+    /// OC-R-081, OC-R-227 — the device config carries the module's Lua scripts (not the session
     /// entry) and takes the automatic boot switch from the spec.
     fn ut_from_spec_carries_scripts() {
         let spec = OcppSpec {
@@ -719,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-216 — a device config without `auto_boot` loads with the switch unset, which means on.
+    /// OC-R-227 — a device config without `auto_boot` loads with the switch unset, which means on.
     fn ut_device_config_loads_without_auto_boot_field() {
         let json = serde_json::json!({
             "ocpp_version": "1.6",
@@ -730,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-216 — `auto_boot` round-trips through TOML and JSON, and an unset switch is not
+    /// OC-R-227 — `auto_boot` round-trips through TOML and JSON, and an unset switch is not
     /// written.
     fn ut_device_config_auto_boot_round_trips() {
         let cfg = OcppDeviceConfig {

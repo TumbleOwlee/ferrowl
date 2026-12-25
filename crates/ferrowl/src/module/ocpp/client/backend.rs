@@ -472,11 +472,11 @@ impl<V: Version> OcppSender<V> {
     }
 }
 
-/// OC-R-122 — build and send a `StatusNotification` for `scope`'s current connector state. Called
-/// after a transaction-start message succeeds, from both the RFID/operator path
-/// (`ClientView::send_payload`) and an accepted remote-start (`spawn_remote_transaction_start`, OC-
-/// R-070). Best-effort: `send_scoped` already records a failure into the message log; there is no
-/// separate diagnostic log write here.
+/// OC-R-122, OC-R-215 — build and send a `StatusNotification` for `scope`'s current connector state.
+/// Called after a transaction-start message succeeds, from both the RFID/operator path
+/// (`ClientView::send_payload`) and an accepted remote-start (`spawn_remote_transaction_start`,
+/// OC-R-070). It also follows every stop message the view sends. Best-effort: `send_scoped` already
+/// records a failure into the message log; there is no separate diagnostic log write here.
 ///
 /// A 2.x transaction starts on the EVSE's first connector (OC-E-102), so the status of that
 /// connector is reported.
@@ -501,7 +501,7 @@ pub(crate) async fn send_status_notification<V: ClientVersion>(
     sender.send_scoped(action, scope).await
 }
 
-/// OC-R-213 — one `StatusNotification` per connector, sent after an `Accepted` boot. Best effort: a
+/// OC-R-224 — one `StatusNotification` per connector, sent after an `Accepted` boot. Best effort: a
 /// failed send is in the message log and does not stop the rest.
 pub(crate) async fn send_connector_statuses<V: ClientVersion>(
     sender: OcppSender<V>,
@@ -526,6 +526,35 @@ pub(crate) async fn send_connector_statuses<V: ClientVersion>(
     for (scope, payload) in targets {
         if let Ok(action) = V::decode_call("StatusNotification", payload) {
             let _ = sender.clone().send_scoped(action, scope).await;
+        }
+    }
+}
+
+/// A transaction-stop message still to be sent, for the connector that held the transaction.
+pub struct StopReport<V: Version> {
+    pub scope: Scope,
+    pub connector_id: i64,
+    pub stop: V::Action,
+}
+
+/// Sends each report's stop message, then (OC-R-215) a `StatusNotification` for its connector,
+/// if that connector still exists. Never applies the post-send state change: it would clear a
+/// transaction started since the report was built. `send_scoped` records each failure in the
+/// message log.
+pub(crate) async fn send_stop_reports<V: ClientVersion>(
+    sender: OcppSender<V>,
+    state: Arc<parking_lot::RwLock<V::Cs>>,
+    reports: Vec<StopReport<V>>,
+) {
+    for report in reports {
+        let _ = sender.clone().send_scoped(report.stop, report.scope).await;
+        let payload = {
+            let s = state.read();
+            V::connector_status_payload(&s, report.connector_id)
+        };
+        let Some(payload) = payload else { continue };
+        if let Ok(action) = V::decode_call("StatusNotification", payload) {
+            let _ = sender.clone().send_scoped(action, report.scope).await;
         }
     }
 }
@@ -639,6 +668,82 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     (y as i32, m as u32, d as u32)
+}
+
+/// A CSMS for loopback tests that records every Call it receives.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::marker::PhantomData;
+    use std::sync::Arc;
+
+    use serde_json::Value;
+
+    use ferrowl_ocpp::csms::{self, CsmsActionHandler};
+    use ferrowl_ocpp::{CallError, CallErrorCode, Version};
+
+    /// Name and payload of each received Call, in order.
+    pub(crate) type Calls = Arc<parking_lot::Mutex<Vec<(String, Value)>>>;
+
+    /// How the CSMS treats the action named in it. Every other Call gets its default response.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Fault {
+        None,
+        Reject(&'static str),
+        NoAnswer(&'static str),
+    }
+
+    struct RecordingCsms<V> {
+        calls: Calls,
+        fault: Fault,
+        _v: PhantomData<fn() -> V>,
+    }
+
+    impl<V: Version> CsmsActionHandler<V> for RecordingCsms<V> {
+        async fn handle_call(
+            &self,
+            _conn: csms::ConnectionId,
+            action: V::Action,
+        ) -> Result<V::Response, CallError> {
+            let name = V::action_name(&action);
+            let payload = V::encode_action(&action).expect("a received action encodes");
+            self.calls.lock().push((name.to_string(), payload));
+            match self.fault {
+                Fault::Reject(n) if n == name => {
+                    Err(CallError::new(CallErrorCode::InternalError, "refused"))
+                }
+                Fault::NoAnswer(n) if n == name => std::future::pending().await,
+                _ => Ok(V::default_response(name).expect("a received action has a response")),
+            }
+        }
+    }
+
+    pub(crate) async fn start_csms<V: Version>(calls: Calls, fault: Fault) -> csms::Server<V>
+    where
+        V::Action: Clone,
+    {
+        let handler = RecordingCsms::<V> {
+            calls,
+            fault,
+            _v: PhantomData,
+        };
+        csms::ServerBuilder::<V>::new(
+            csms::Config {
+                host: "127.0.0.1".to_owned(),
+                port: 0,
+                timeout_ms: 2000,
+                reconnect: true,
+                basic_auth: None,
+                tls: Default::default(),
+            },
+            ferrowl_ocpp::new_self_signed_cache(),
+        )
+        .spawn(
+            handler,
+            |_level: ferrowl_ocpp::Level, _s: String| async move {},
+        )
+        .await
+        .expect("server failed to bind")
+    }
 }
 
 #[cfg(test)]
@@ -1315,5 +1420,33 @@ mod tests {
         assert_eq!(recorded[0].payload["connectorId"], 1);
         assert_eq!(recorded[0].payload["connectorStatus"], "Occupied");
         assert_eq!(recorded[0].scope, Scope::evse(1, Some(2)));
+    }
+
+    #[tokio::test]
+    /// OC-E-107 — the stop message of a connector that is gone is still sent, without a
+    /// `StatusNotification`.
+    async fn ut_status_skipped_when_connector_is_gone() {
+        use ferrowl_ocpp::{V1_6, Version};
+
+        let messages: Messages = Arc::new(RwLock::new(Vec::new()));
+        let state = Arc::new(parking_lot::RwLock::new(
+            crate::module::ocpp::client::v1_6::state::CsState::default(),
+        ));
+        let stop = V1_6::decode_call(
+            "StopTransaction",
+            json!({ "meterStop": 0, "timestamp": "2026-01-01T00:00:00Z", "transactionId": 7 }),
+        )
+        .expect("action decodes");
+        let report = StopReport::<V1_6> {
+            scope: Scope::connector(9),
+            connector_id: 9,
+            stop,
+        };
+
+        send_stop_reports(OcppSender::detached(messages.clone()), state, vec![report]).await;
+
+        let messages = messages.read().await;
+        assert!(messages.iter().any(|m| m.name == "StopTransaction"));
+        assert!(messages.iter().all(|m| m.name != "StatusNotification"));
     }
 }

@@ -442,6 +442,13 @@ impl ConnectorState {
         true
     }
 
+    /// Clears `transaction_id` and `limit`, sets `status` to `Available`.
+    pub fn end_tx(&mut self) -> Option<i64> {
+        self.limit = None;
+        self.status = "Available".to_string();
+        self.transaction_id.take()
+    }
+
     /// Energy meter reading in Wh (StartTransaction/StopTransaction units).
     pub fn meter_wh(&self) -> i64 {
         (self.total_energy * 1000.0) as i64
@@ -608,5 +615,29 @@ mod tests {
         ] {
             assert!(c.get_field(name).is_none(), "{name}");
         }
+    }
+
+    #[test]
+    /// OC-R-072 — ending a transaction clears the transaction-scoped limit and keeps the default
+    /// and maximum limits and the meter readings.
+    fn ut_end_tx_clears_transaction_and_tx_limit() {
+        let mut c = ConnectorState::new(1);
+        c.transaction_id = Some(42);
+        c.status = "Charging".to_string();
+        c.limit = Some(16.0);
+        c.default_limit = Some(10.0);
+        c.max_limit = Some(32.0);
+        c.total_energy = 12.5;
+        c.session_energy = 1.5;
+
+        assert_eq!(c.end_tx(), Some(42));
+        assert_eq!(c.transaction_id, None);
+        assert_eq!(c.status, "Available");
+        assert_eq!(c.limit, None);
+        assert_eq!(c.default_limit, Some(10.0));
+        assert_eq!(c.max_limit, Some(32.0));
+        assert_eq!(c.total_energy, 12.5);
+        assert_eq!(c.session_energy, 1.5);
+        assert_eq!(c.end_tx(), None);
     }
 }

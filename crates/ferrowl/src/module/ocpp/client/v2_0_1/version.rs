@@ -119,6 +119,10 @@ impl ClientVersion for V2_0_1 {
         common::apply_edit(s, edit, value)
     }
 
+    fn connector_status_payload(s: &CsState, connector_id: i64) -> Option<serde_json::Value> {
+        common::connector_status_payload(s, connector_id)
+    }
+
     fn state_payload(s: &CsState, name: &str, scope: Scope) -> serde_json::Value {
         common::state_payload(s, name, scope)
     }

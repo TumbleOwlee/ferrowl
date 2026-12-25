@@ -1,7 +1,8 @@
 //! OCPP 2.0.1 inbound (CSMS→CS) decision logic — the fully-typed [`Inbound`] impl the generic
 //! [`CsStateHandler`](crate::module::ocpp::client::handler) delegates to. It matches the typed
 //! `Action201` enum, reads typed request fields, mutates the shared [`CsState`], and builds typed
-//! `rust_ocpp::v2_0_1` responses; no `serde_json::Value` is touched. GetVariables is answered from
+//! `rust_ocpp::v2_0_1` responses; no `serde_json::Value` is touched, except that the meter samples
+//! of a stop report come from the connector's `meter_value_json`. GetVariables is answered from
 //! the variable store, SetVariables writes it, Reset mutates state, EVSE-scoped Calls are simulated
 //! against the connector on the targeted EVSE, and every other inbound Call is default-accepted
 //! (see `UNHANDLED.md`). The 2.1 twin (`v2_1/inbound.rs`) is a deliberate near-copy — identical
@@ -13,25 +14,31 @@ use parking_lot::RwLock;
 
 use ferrowl_ocpp::v2_0_1::datatypes::get_variable_result::GetVariableResultType;
 use ferrowl_ocpp::v2_0_1::datatypes::set_variable_result::SetVariableResultType;
+use ferrowl_ocpp::v2_0_1::datatypes::transaction::TransactionType;
 use ferrowl_ocpp::v2_0_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::charging_profile_status::ChargingProfileStatusEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::charging_rate_unit::ChargingRateUnitEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::get_variable_status::GetVariableStatusEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::operational_status::OperationalStatusEnumType;
+use ferrowl_ocpp::v2_0_1::enumerations::reason::ReasonEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::reset_status::ResetStatusEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::set_variable_status::SetVariableStatusEnumType;
+use ferrowl_ocpp::v2_0_1::enumerations::transaction_event::TransactionEventEnumType;
+use ferrowl_ocpp::v2_0_1::enumerations::trigger_reason::TriggerReasonEnumType;
 use ferrowl_ocpp::v2_0_1::messages::get_variables::GetVariablesResponse;
 use ferrowl_ocpp::v2_0_1::messages::reset::ResetResponse;
 use ferrowl_ocpp::v2_0_1::messages::set_charging_profile::SetChargingProfileResponse;
 use ferrowl_ocpp::v2_0_1::messages::set_variables::SetVariablesResponse;
+use ferrowl_ocpp::v2_0_1::messages::transaction_event::TransactionEventRequest;
 use ferrowl_ocpp::{Action201, CallError, CallErrorCode, Response201, V2_0_1, Version};
 
-use crate::module::ocpp::client::backend::OcppSender;
+use crate::module::ocpp::client::backend::{OcppSender, StopReport, rfc3339_now};
 use crate::module::ocpp::client::config::ConfigKey;
 use crate::module::ocpp::client::handler::Inbound;
-use crate::module::ocpp::client::v2_0_1::state::{ChargingState, CsState};
+use crate::module::ocpp::client::v2_0_1::state::{ChargingState, ConnectorState, CsState};
 use crate::module::ocpp::client::v2_common::clear_limit_by_purpose;
 use crate::module::ocpp::lock::{with_state, with_state_mut};
+use crate::module::ocpp::scope::Scope;
 
 /// The wire name of a charging-profile purpose, for the log context string.
 fn purpose_str(p: &ChargingProfilePurposeEnumType) -> &'static str {
@@ -45,11 +52,43 @@ fn purpose_str(p: &ChargingProfilePurposeEnumType) -> &'static str {
     }
 }
 
+/// Ends the connector's transaction, if any, and builds its stop report from the meter reading
+/// before that.
+fn stop_report(
+    c: &mut ConnectorState,
+    trigger_reason: TriggerReasonEnumType,
+    stopped_reason: ReasonEnumType,
+) -> Option<StopReport<V2_0_1>> {
+    c.transaction_id.as_ref()?;
+    let seq_no = c.next_seq();
+    let meter_value = serde_json::from_value(c.meter_value_json()).ok();
+    let transaction_id = c.end_tx()?;
+    Some(StopReport {
+        scope: Scope::evse(c.evse_id, None),
+        connector_id: c.connector_id,
+        stop: Action201::TransactionEvent(Box::new(TransactionEventRequest {
+            event_type: TransactionEventEnumType::Ended,
+            meter_value,
+            seq_no,
+            timestamp: rfc3339_now().parse().expect("rfc3339_now returns RFC 3339"),
+            trigger_reason,
+            transaction_info: TransactionType {
+                charging_state: Some(c.charging_state.into()),
+                stopped_reason: Some(stopped_reason),
+                transaction_id,
+                ..Default::default()
+            },
+            ..Default::default()
+        })),
+    })
+}
+
 impl Inbound for V2_0_1 {
     fn respond(
         state: &Arc<RwLock<CsState>>,
         sender: &OcppSender<V2_0_1>,
         action: &Action201,
+        stops: &mut Vec<StopReport<V2_0_1>>,
     ) -> (Result<Response201, CallError>, String) {
         match action {
             Action201::GetVariables(req) => with_state(state, |s| {
@@ -119,10 +158,20 @@ impl Inbound for V2_0_1 {
                     "variables updated".to_string(),
                 )
             }),
-            Action201::Reset(_) => with_state_mut(state, |s| {
-                for c in &mut s.connectors {
+            // OC-E-103: the reset type is ignored, every type ends the transaction at once.
+            Action201::Reset(req) => with_state_mut(state, |s| {
+                let evse = req.evse_id.map(i64::from).filter(|&e| e != 0);
+                for c in s
+                    .connectors
+                    .iter_mut()
+                    .filter(|c| evse.is_none_or(|e| c.evse_id == e))
+                {
+                    stops.extend(stop_report(
+                        c,
+                        TriggerReasonEnumType::ResetCommand,
+                        ReasonEnumType::ImmediateReset,
+                    ));
                     c.status = "Available".to_string();
-                    c.transaction_id = None;
                     c.session_energy = 0.0;
                     c.charging_state = ChargingState::Idle;
                 }
@@ -332,10 +381,11 @@ impl Inbound for V2_0_1 {
                         .find(|c| c.transaction_id.as_deref() == Some(tx.as_str()))
                     {
                         Some(c) => {
-                            c.transaction_id = None;
-                            c.limit = None;
-                            c.status = "Available".to_string();
-                            c.charging_state = ChargingState::Idle;
+                            stops.extend(stop_report(
+                                c,
+                                TriggerReasonEnumType::RemoteStop,
+                                ReasonEnumType::Remote,
+                            ));
                             format!("stopped tx {tx} on evse {}", c.evse_id)
                         }
                         None => format!("no active tx {tx}"),

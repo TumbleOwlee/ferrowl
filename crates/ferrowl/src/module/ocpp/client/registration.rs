@@ -37,7 +37,7 @@ impl BootAnswer {
 
 use std::time::{Duration, Instant};
 
-/// Wait before the next automatic boot when the CSMS gives none (OC-R-211, OC-E-108).
+/// Wait before the next automatic boot when the CSMS gives none (OC-R-222, OC-E-108).
 const BOOT_RETRY_SECS: u64 = 30;
 
 #[derive(Debug, Default)]
@@ -138,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-214, OC-R-060 — the status and the interval are read from a boot answer; an interval
+    /// OC-R-225, OC-R-060 — the status and the interval are read from a boot answer; an interval
     /// of 0 or none is unset, and an answer without a known status is no answer.
     fn ut_boot_answer_reads_status_and_interval() {
         use RegistrationStatus::{Accepted, Pending, Rejected};
@@ -170,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-214, OC-R-218 — the registration status follows the latest answer and is `None`
+    /// OC-R-225, OC-R-229 — the registration status follows the latest answer and is `None`
     /// without one on the current connection.
     fn ut_registration_follows_latest_answer() {
         let mut r = Registration::default();
@@ -206,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-214 — an answer to a boot sent on an earlier connection does not set the status.
+    /// OC-R-225 — an answer to a boot sent on an earlier connection does not set the status.
     fn ut_answer_of_an_earlier_connection_is_ignored() {
         let mut r = Registration::default();
         r.connected(Instant::now());
@@ -251,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-210, OC-R-212 — one boot is due after a connect, none after it was taken or accepted,
+    /// OC-R-221, OC-R-223 — one boot is due after a connect, none after it was taken or accepted,
     /// and none without a connection.
     fn ut_boot_is_due_once_per_connection() {
         let t = Instant::now();
@@ -276,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-211 — after `Pending` or `Rejected` the next boot is due after the answer's interval,
+    /// OC-R-222 — after `Pending` or `Rejected` the next boot is due after the answer's interval,
     /// or after 30 s without one.
     fn ut_deferred_boot_waits_for_the_interval() {
         use RegistrationStatus::{Pending, Rejected};
@@ -294,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-103, OC-E-108 — a failed automatic boot is due again after 30 s and leaves the status.
+    /// OC-E-110, OC-E-108 — a failed automatic boot is due again after 30 s and leaves the status.
     fn ut_failed_boot_is_due_after_30_s() {
         let t = Instant::now();
         for (first, label) in [
@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-212 — a late failure sets no boot time after `Accepted` or for an earlier connection,
+    /// OC-R-223 — a late failure sets no boot time after `Accepted` or for an earlier connection,
     /// and does not move a boot time already set.
     fn ut_boot_failure_respects_a_newer_answer() {
         let t = Instant::now();
