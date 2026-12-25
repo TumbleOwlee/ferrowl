@@ -145,6 +145,7 @@
 | **OC-E-112** | A client is created in the setup dialog from an existing device config file | it takes `auto_boot` from the file, and the `Auto Boot` toggle has no effect (OC-R-228) |
 | **OC-E-113** | 2.x EVSE with several connectors, `BootNotification` answered `Accepted` | each connector gets its own `StatusNotification` with its own connector id and status (OC-R-224) |
 | **OC-E-114** | `StatusNotification` or `MeterValues` sent through `C_OCPP` `Connector(id)` on a 2.x EVSE with several connectors | reports the connector with that connector id, not the EVSE's first connector |
+| **OC-E-115** | While the client is connected, a remote stop, a reset, an operator or a script ends a transaction while the registration status (OC-R-225) is not `Accepted` | the stop message and its `StatusNotification` are transmitted, because only automatic Heartbeat and MeterValues are held back (OC-R-210, OC-R-211, OC-R-215, OC-R-220) |
 
 ---
 

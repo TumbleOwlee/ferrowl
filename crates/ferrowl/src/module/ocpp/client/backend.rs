@@ -15,7 +15,7 @@ use ferrowl_ocpp::cs::{Client, ClientBuilder, Command, Config, CsActionHandler};
 use ferrowl_ocpp::{Error, Version};
 
 use crate::module::ocpp::client::view::{ClientState, ClientVersion};
-use crate::module::ocpp::config::device::OcppDeviceConfig;
+use crate::module::ocpp::config::device::{ConnectorRef, OcppDeviceConfig};
 use crate::module::ocpp::config::session::OcppSpec;
 use crate::module::ocpp::scope::Scope;
 use crate::module::ocpp::wire_log::{encode_action_or_log, encode_response_or_log};
@@ -507,23 +507,33 @@ pub(crate) async fn send_connector_statuses<V: ClientVersion>(
     sender: OcppSender<V>,
     state: &Arc<parking_lot::RwLock<V::Cs>>,
 ) {
-    let targets: Vec<(Scope, Value)> = {
+    let connectors: Vec<ConnectorRef> = {
         let s = state.read();
         (0..s.connector_count())
-            .map(|i| {
-                let c = V::connector_ref(&s, i);
-                let address = Scope {
-                    evse: c.evse,
-                    connector: Some(c.connector),
-                };
-                (
-                    V::scope_of(&s, i),
-                    V::state_payload(&s, "StatusNotification", address),
-                )
-            })
+            .map(|i| V::connector_ref(&s, i))
             .collect()
     };
-    for (scope, payload) in targets {
+    for connector in connectors {
+        // Built right before the send: the connector can change while an earlier status is
+        // awaiting its answer.
+        let target = {
+            let s = state.read();
+            (0..s.connector_count())
+                .find(|&i| V::connector_ref(&s, i) == connector)
+                .map(|i| {
+                    let address = Scope {
+                        evse: connector.evse,
+                        connector: Some(connector.connector),
+                    };
+                    (
+                        V::scope_of(&s, i),
+                        V::state_payload(&s, "StatusNotification", address),
+                    )
+                })
+        };
+        let Some((scope, payload)) = target else {
+            continue;
+        };
         if let Ok(action) = V::decode_call("StatusNotification", payload) {
             let _ = sender.clone().send_scoped(action, scope).await;
         }

@@ -604,7 +604,8 @@ impl<V: ClientVersion> ClientView<V> {
                 self.send_payload("BootNotification", payload, Scope::CS, true);
             }
 
-            // With the automatic boot on, nothing is sent by itself before `Accepted` (OC-R-220).
+            // With the automatic boot on, no Heartbeat or MeterValues goes out by itself before
+            // `Accepted` (OC-R-220).
             let gate_open = online
                 && (!auto_boot
                     || self.with_state(|s| s.registration().status())
@@ -2639,6 +2640,10 @@ mod tests {
     struct BootCsms {
         calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
         boots: Arc<Mutex<std::collections::VecDeque<BootReply>>>,
+        /// The connection of the latest Call, for a Call from the CSMS to the client.
+        conn: Arc<Mutex<Option<csms::ConnectionId>>>,
+        /// Runs before the answer to the next `StatusNotification`.
+        on_status: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     }
 
     fn boot_body(status: &str, interval: u64) -> serde_json::Value {
@@ -2652,10 +2657,16 @@ mod tests {
     impl<V: ferrowl_ocpp::Version> CsmsActionHandler<V> for BootCsms {
         async fn handle_call(
             &self,
-            _conn: csms::ConnectionId,
+            conn: csms::ConnectionId,
             action: V::Action,
         ) -> Result<V::Response, ferrowl_ocpp::CallError> {
             let name = V::action_name(&action);
+            *self.conn.lock() = Some(conn);
+            if name == "StatusNotification"
+                && let Some(hook) = self.on_status.lock().take()
+            {
+                hook();
+            }
             let payload = V::encode_action(&action).expect("action encodes");
             self.calls.lock().push((name.to_string(), payload));
             let body = match name {
@@ -2677,7 +2688,9 @@ mod tests {
                     }
                 }
                 "Heartbeat" => serde_json::json!({ "currentTime": "2026-01-01T00:00:00Z" }),
-                "StatusNotification" | "MeterValues" | "TransactionEvent" => serde_json::json!({}),
+                "StatusNotification" | "StopTransaction" | "MeterValues" | "TransactionEvent" => {
+                    serde_json::json!({})
+                }
                 _ => {
                     return Err(ferrowl_ocpp::CallError::new(
                         ferrowl_ocpp::CallErrorCode::NotImplemented,
@@ -3396,5 +3409,112 @@ mod tests {
         wait_label(&v, "Accepted").await;
         drive_for(&mut v, 50).await;
         assert_eq!(count_calls(&csms, "StatusNotification"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-224 — each `StatusNotification` of the round after `Accepted` reports the connector as
+    /// it is when sent, and a connector removed during the round gets none.
+    async fn it_status_round_reports_the_current_status() {
+        let csms = BootCsms::default();
+        let (_server, port) = boot_server::<ferrowl_ocpp::V1_6>(csms.clone(), 0).await;
+        let mut v = client_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, port);
+        v.with_state_mut(|s| {
+            s.connectors.clear();
+            s.add_connector(1);
+            s.add_connector(2);
+            s.add_connector(3);
+        });
+        let state = v.state.clone();
+        *csms.on_status.lock() = Some(Box::new(move || {
+            with_state_mut(&state, |s| {
+                s.connectors[1].status = "Faulted".into();
+                s.connectors.pop();
+            });
+        }));
+        connect(&mut v).await;
+        drive(&mut v, "the round starts", |_| {
+            count_calls(&csms, "StatusNotification") >= 2
+        })
+        .await;
+        drive_for(&mut v, 50).await;
+
+        let sent: Vec<_> = payloads(&csms, "StatusNotification")
+            .iter()
+            .map(|p| (p["connectorId"].clone(), p["status"].clone()))
+            .collect();
+        assert_eq!(
+            sent,
+            [(1.into(), "Available".into()), (2.into(), "Faulted".into())]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-E-115, OC-R-220 — before `Accepted` a remote stop, a reset, an operator's stop and a
+    /// script's stop still transmit the stop message and its `StatusNotification`, and no
+    /// `Heartbeat` or `MeterValues` goes out.
+    async fn it_stops_are_reported_before_accepted() {
+        use ferrowl_ocpp::{V1_6, Version};
+
+        let csms = BootCsms::default();
+        csms.boots
+            .lock()
+            .push_back(BootReply::Answer(boot_body("Pending", 60)));
+        let (server, port) = boot_server::<V1_6>(csms.clone(), 0).await;
+        let mut v = client_view::<V1_6>(OcppVersion::V1_6, port);
+        connect(&mut v).await;
+        drive(&mut v, "the boot is deferred", |v| {
+            registration_label(v) == "Pending"
+        })
+        .await;
+
+        enum Stop {
+            Csms(&'static str, serde_json::Value),
+            Operator,
+            Script,
+        }
+        let stops = [
+            Stop::Csms(
+                "RemoteStopTransaction",
+                serde_json::json!({ "transactionId": 42 }),
+            ),
+            Stop::Csms("Reset", serde_json::json!({ "type": "Soft" })),
+            Stop::Operator,
+            Stop::Script,
+        ];
+        let by_hand = serde_json::json!({
+            "meterStop": 0,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "transactionId": 42,
+        });
+        for (done, stop) in stops.into_iter().enumerate() {
+            v.with_state_mut(|s| s.connectors[0].transaction_id = Some(42));
+            let scope = Scope::connector(1);
+            match stop {
+                Stop::Csms(name, payload) => {
+                    let conn = csms.conn.lock().expect("the station has called");
+                    let action = V1_6::decode_call(name, payload).expect("action decodes");
+                    server.call(conn, action).await.expect("client answers");
+                }
+                Stop::Operator => {
+                    v.deferred.send = Some(("StopTransaction".into(), by_hand.clone(), scope));
+                }
+                Stop::Script => {
+                    v.dispatch_lua_action(scope, "StopTransaction", by_hand.clone());
+                }
+            }
+            drive(&mut v, "the stop is reported", |_| {
+                count_calls(&csms, "StopTransaction") == done + 1
+                    && count_calls(&csms, "StatusNotification") == done + 1
+            })
+            .await;
+        }
+
+        // A live transaction, so that only the hold-back keeps `MeterValues` from going out.
+        v.with_state_mut(|s| s.connectors[0].transaction_id = Some(42));
+        // More than the 300 ticks of the 30 s fallback cadence.
+        refresh_times(&mut v, 301).await;
+        assert_eq!(registration_label(&v), "Pending");
+        assert_eq!(count_calls(&csms, "Heartbeat"), 0);
+        assert_eq!(count_calls(&csms, "MeterValues"), 0);
     }
 }
