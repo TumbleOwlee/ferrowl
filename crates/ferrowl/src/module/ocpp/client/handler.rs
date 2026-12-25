@@ -2062,4 +2062,44 @@ mod tests {
         check::<V2_0_1>(OcppVersion::V2_0_1).await;
         check::<V2_1>(OcppVersion::V2_1).await;
     }
+
+    #[test]
+    /// OC-R-072, OC-R-243 — a reset keeps the profiles that are not scoped to a transaction.
+    fn ut_reset_keeps_other_profiles() {
+        let mut s = two_evses();
+        s.connectors[0].transaction_id = Some("tx".into());
+        let profile = |id, assignment| ChargingProfile {
+            id,
+            assignment,
+            stack_level: 0,
+            start_ms: 0,
+            duration_s: None,
+            valid_from_ms: None,
+            valid_to_ms: None,
+            limit: Limit {
+                value: 16.0,
+                unit: ChargingRateUnitEnumType::A,
+            },
+        };
+        let default = profile(
+            2,
+            Assignment::General {
+                purpose: ChargingProfilePurposeEnumType::TxDefaultProfile,
+                id: 1,
+            },
+        );
+        s.profiles.install(profile(
+            1,
+            Assignment::Tx {
+                id: 1,
+                transaction: "tx".into(),
+            },
+        ));
+        s.profiles.install(default.clone());
+        let h = handler_with(s);
+        responded::<V2_0_1>(&h, "Reset", json!({ "type": "Immediate" }));
+        let mut expected = ProfileStore::default();
+        expected.install(default);
+        assert_eq!(h.state.read().profiles, expected);
+    }
 }

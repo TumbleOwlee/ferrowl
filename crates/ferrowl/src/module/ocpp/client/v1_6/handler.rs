@@ -1710,4 +1710,32 @@ mod tests {
         assert_eq!(names(&calls), ["StopTransaction", "StatusNotification"]);
         assert_available(&calls[1], 1);
     }
+
+    #[test]
+    /// OC-R-072, OC-R-243 — a reset keeps the profiles that are not scoped to a transaction.
+    fn ut_reset_keeps_other_profiles() {
+        let mut s = three_connectors(&[(1, 41)]);
+        let default = ChargingProfile {
+            id: 2,
+            assignment: Assignment::General {
+                purpose: ChargingProfilePurposeEnumType::TxDefaultProfile,
+                id: 1,
+            },
+            stack_level: 0,
+            start_ms: 0,
+            duration_s: None,
+            valid_from_ms: None,
+            valid_to_ms: None,
+            limit: Limit {
+                value: 16.0,
+                unit: ChargingRateUnitEnumType::A,
+            },
+        };
+        s.profiles.install(default.clone());
+        let h = handler_with(s);
+        reports(&h, "Reset", json!({ "type": "Hard" }));
+        let mut expected = crate::module::ocpp::client::charging::ProfileStore::default();
+        expected.install(default);
+        assert_eq!(h.state.read().profiles, expected);
+    }
 }

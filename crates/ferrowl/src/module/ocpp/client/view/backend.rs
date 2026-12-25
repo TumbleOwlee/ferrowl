@@ -374,6 +374,10 @@ impl<V: ClientVersion> ClientView<V> {
         });
     }
 
+    fn discard_charging_profiles(&self) {
+        self.with_state_mut(ClientState::discard_charging_profiles);
+    }
+
     pub(super) fn refresh_impl<'a>(&'a mut self) -> RefreshFuture<'a> {
         Box::pin(async move {
             // UI-R-314/UI-R-315/UI-R-350 — a deferred stop-bearing lifecycle command or applied
@@ -384,6 +388,7 @@ impl<V: ClientVersion> ClientView<V> {
             {
                 match self.pending_lifecycle.take() {
                     Some(PendingLifecycle::Stop) => {
+                        self.discard_charging_profiles();
                         let (level, msg) = match stop_result {
                             Ok(()) => (Level::Info, "Disconnected".to_string()),
                             // OC-R-102 — a stop failure logs at Error.
@@ -402,6 +407,7 @@ impl<V: ClientVersion> ClientView<V> {
                                 .await
                                 .write(Level::Error, &format!("Reconnect: stop failed: {e}"));
                         }
+                        self.discard_charging_profiles();
                         let handler = self.make_handler();
                         let (level, msg) = match self
                             .backend
@@ -468,6 +474,7 @@ impl<V: ClientVersion> ClientView<V> {
                                         }
                                     }
                                     Some(MergedCommand::Stop) => {
+                                        self.discard_charging_profiles();
                                         let (level, msg) = match stop_error {
                                             None => (Level::Info, "Disconnected".to_string()),
                                             Some(e) => {
@@ -483,6 +490,9 @@ impl<V: ClientVersion> ClientView<V> {
                                         });
                                     }
                                     Some(cmd @ (MergedCommand::Start | MergedCommand::Restart)) => {
+                                        if matches!(cmd, MergedCommand::Restart) {
+                                            self.discard_charging_profiles();
+                                        }
                                         let handler = self.make_handler();
                                         let (level, msg) = match (
                                             self.backend
@@ -773,6 +783,7 @@ impl<V: ClientVersion> ClientView<V> {
                     // `refresh()` to ever observe — logged, never returned as `:stop`'s own
                     // immediate result (UI-R-315).
                     Err(e) => {
+                        self.discard_charging_profiles();
                         self.log
                             .write()
                             .await
@@ -800,6 +811,7 @@ impl<V: ClientVersion> ClientView<V> {
                     // Nothing was running: run the follow-up start immediately — there is no
                     // in-flight task `poll_stop()` could ever resolve.
                     Err(ferrowl_ocpp::Error::NotRunning) => {
+                        self.discard_charging_profiles();
                         let handler = self.make_handler();
                         match self
                             .backend
@@ -874,10 +886,13 @@ mod tests {
     use super::*;
     use crate::module::ocpp::client::backend::Dir;
     use crate::module::ocpp::client::backend::testing::{Calls, Fault, start_csms};
+    use crate::module::ocpp::client::charging::{Assignment, ChargingProfile, Limit};
     use crate::module::ocpp::client::v2_0_1::state::CsState as CsState2x;
     use crate::module::ocpp::config::session::{OcppProtocol, OcppRole, OcppSpec, OcppVersion};
     use crate::module::view::ModuleView;
     use ferrowl_ocpp::csms::{self, CsmsActionHandler};
+    use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType;
+    use ferrowl_ocpp::v2_1::enumerations::charging_rate_unit::ChargingRateUnitEnumType;
 
     /// No-op log sink for the CSMS side, mirroring `ferrowl-ocpp/tests/ws_loopback_v16.rs::sink`.
     fn sink() -> impl ferrowl_ocpp::LogFn + Clone {
@@ -3516,5 +3531,191 @@ mod tests {
         assert_eq!(registration_label(&v), "Pending");
         assert_eq!(count_calls(&csms, "Heartbeat"), 0);
         assert_eq!(count_calls(&csms, "MeterValues"), 0);
+    }
+
+    fn default_limit_profile() -> ChargingProfile {
+        ChargingProfile {
+            id: 1,
+            assignment: Assignment::General {
+                purpose: ChargingProfilePurposeEnumType::TxDefaultProfile,
+                id: 1,
+            },
+            stack_level: 0,
+            start_ms: 0,
+            duration_s: None,
+            valid_from_ms: None,
+            valid_to_ms: None,
+            limit: Limit {
+                value: 16.0,
+                unit: ChargingRateUnitEnumType::A,
+            },
+        }
+    }
+
+    /// The two station states a view holds, so one test body covers every version.
+    trait InstallProfile: ClientState {
+        fn install_default_limit(&mut self);
+    }
+
+    impl InstallProfile for crate::module::ocpp::client::v1_6::state::CsState {
+        fn install_default_limit(&mut self) {
+            self.profiles.install(default_limit_profile());
+        }
+    }
+
+    impl InstallProfile for CsState2x {
+        fn install_default_limit(&mut self) {
+            self.profiles.install(default_limit_profile());
+        }
+    }
+
+    fn install_default_limit<V: ClientVersion>(v: &ClientView<V>)
+    where
+        V::Cs: InstallProfile,
+    {
+        v.with_state_mut(InstallProfile::install_default_limit);
+    }
+
+    fn has_default_limit<V: ClientVersion>(v: &ClientView<V>) -> bool {
+        match v.with_state(|s| s.conn_get_field(0, "Default Charge Limit")) {
+            Some(ferrowl_lua::module::ValueType::Float(limit)) => {
+                assert_eq!(limit, 16.0);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// OC-R-248 — a `:stop` and a `:restart` of a connected station discard the stored profiles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_stop_and_restart_discard_profiles() {
+        async fn check<V: ClientVersion>(version: OcppVersion)
+        where
+            V::Action: Clone,
+            V::Cs: InstallProfile,
+        {
+            let (_server, mut v, _calls) = connected_view::<V>(version, Fault::None, None).await;
+            install_default_limit(&v);
+            assert!(has_default_limit(&v));
+            v.handle_command("stop").await;
+            settle_view(&mut v).await;
+            assert!(!has_default_limit(&v), "stop");
+
+            connect(&mut v).await;
+            install_default_limit(&v);
+            v.handle_command("restart").await;
+            settle_view(&mut v).await;
+            assert!(!has_default_limit(&v), "restart");
+            v.backend.stop().await.expect("cleanup stop");
+        }
+        check::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6).await;
+        check::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1).await;
+    }
+
+    /// OC-R-248 — `:stop` and `:restart` discard the stored profiles with no task running too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ut_stop_and_restart_without_connection_discard_profiles() {
+        let guard = reserve_tcp_port();
+        let port = guard.port();
+        let _listener = guard.into_listener();
+        let mut v = client_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, port);
+        v.spec.timeout_ms = Some(60_000);
+
+        install_default_limit(&v);
+        v.handle_command("stop").await;
+        assert!(!has_default_limit(&v), "stop");
+
+        install_default_limit(&v);
+        v.handle_command("restart").await;
+        assert!(!has_default_limit(&v), "restart");
+        v.backend.stop().await.expect("cleanup stop");
+    }
+
+    /// OC-R-248 — a `:stop` or `:restart` typed while an edit is pending discards the profiles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ut_stop_or_restart_during_pending_edit_discards_profiles() {
+        for command in ["stop", "restart"] {
+            let mut p = pending_apply(|_| {}).await;
+            install_default_limit(&p.v);
+            p.v.handle_command(command).await;
+            settle_view(&mut p.v).await;
+            assert!(!has_default_limit(&p.v), "{command}");
+            p.v.backend.stop().await.expect("cleanup stop");
+        }
+    }
+
+    /// OC-R-243 — an edit applied in place keeps the stored profiles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_edit_in_place_keeps_profiles() {
+        let (_server, mut v, _calls) =
+            connected_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, Fault::None, None).await;
+        install_default_limit(&v);
+        let mut edited = v.spec.clone();
+        edited.timeout_ms = Some(1500);
+        v.deferred.setup = Some((edited, String::new(), Vec::new()));
+        v.refresh().await;
+        settle_view(&mut v).await;
+        assert_eq!(v.spec.timeout_ms, Some(1500));
+        assert!(has_default_limit(&v));
+        v.backend.stop().await.expect("cleanup stop");
+    }
+
+    /// OC-E-128 — an edit that replaces a pending `:stop` or `:restart` keeps the profiles. One
+    /// thread, so the task cannot end before the edit is applied.
+    #[tokio::test]
+    async fn ut_edit_over_pending_stop_or_restart_keeps_profiles() {
+        for command in ["stop", "restart"] {
+            let (_server, mut v, _calls) =
+                connected_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, Fault::None, None).await;
+            install_default_limit(&v);
+            v.handle_command(command).await;
+            assert!(v.lifecycle_pending());
+            let mut edited = v.spec.clone();
+            edited.timeout_ms = Some(1500);
+            v.deferred.setup = Some((edited, String::new(), Vec::new()));
+            v.refresh().await;
+            settle_view(&mut v).await;
+            assert_eq!(v.spec.timeout_ms, Some(1500));
+            assert!(has_default_limit(&v), "{command}");
+            v.backend.stop().await.expect("cleanup stop");
+        }
+    }
+
+    /// OC-R-243 — the stored profiles survive a lost connection and apply after the reconnect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_scenario_profiles_survive_a_lost_connection() {
+        async fn check<V: ClientVersion>(version: OcppVersion)
+        where
+            V::Action: Clone,
+            V::Cs: InstallProfile,
+        {
+            let port = reserve_tcp_port().release();
+            let (server, _) = boot_server::<V>(BootCsms::default(), port).await;
+            let mut v = client_view::<V>(version, port);
+            connect(&mut v).await;
+            drive(&mut v, "the boot is accepted", |v| {
+                registration_label(v) == "Accepted"
+            })
+            .await;
+            install_default_limit(&v);
+
+            server.terminate().await.expect("terminate CSMS");
+            drive(&mut v, "the connection is gone", |v| {
+                registration_label(v) == "None"
+            })
+            .await;
+            assert!(has_default_limit(&v));
+            let (_server, _) = boot_server::<V>(BootCsms::default(), port).await;
+            drive(&mut v, "the boot on the new connection", |v| {
+                registration_label(v) == "Accepted"
+            })
+            .await;
+            assert!(has_default_limit(&v));
+            v.backend.stop().await.expect("cleanup stop");
+        }
+        check::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6).await;
+        check::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1).await;
     }
 }

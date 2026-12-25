@@ -101,6 +101,9 @@ impl ClientState for CsState {
                 .collect()
         })
     }
+    fn discard_charging_profiles(&mut self) {
+        self.profiles.clear(&ClearCriteria::default());
+    }
     fn config(&self) -> &[ConfigKey] {
         &self.config
     }

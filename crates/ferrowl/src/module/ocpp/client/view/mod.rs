@@ -71,6 +71,8 @@ pub trait ClientState: ClientFields + Default + Send + Sync + 'static {
     fn connector_count(&self) -> usize;
     /// Remove all connectors (re-seeded from device config).
     fn clear_connectors(&mut self);
+    /// Clears the store with default criteria (module stopped or restarted).
+    fn discard_charging_profiles(&mut self);
     /// Remove the connector at list index `idx`.
     fn remove_connector_at(&mut self, idx: usize);
     /// The list index of the connector with `connector_id`.
