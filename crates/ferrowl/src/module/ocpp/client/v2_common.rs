@@ -564,6 +564,7 @@ pub(crate) fn live_transactions(s: &CsState, connectors: &[ConnectorRef]) -> Vec
 mod tests {
     use super::*;
     use crate::module::ocpp::client::charging::{Assignment, ChargingProfile, Limit, ProfileStore};
+    use crate::module::ocpp::client::view::ClientVersion;
     use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType as Purpose;
 
     /// A CS with the given EVSE ids seeded via `add_connector` at connector ids 1..=n.
@@ -1027,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-275, OC-R-072, OC-R-205, OC-R-206 — a script's `Ended` clears the transaction and its `Charge Limit`, sets `Available` and `Idle`, and reports `Idle`.
+    /// OC-R-275, OC-R-072, OC-R-205, OC-R-206 — a script's `Ended` removes the transaction and its `TxProfile` profiles, sets `Available` and `Idle`, and reports `Idle`.
     fn ut_script_ended_ends_the_transaction() {
         fn check<V: Version>() {
             let (mut s, tx) = started(&[1]);
@@ -1107,6 +1108,25 @@ mod tests {
             assert_eq!(c.seq_no, 1);
             assert_eq!(c.transaction_id.as_deref(), tx.as_str());
             assert_eq!(c.status, "Occupied");
+        }
+        check::<ferrowl_ocpp::V2_0_1>();
+        check::<ferrowl_ocpp::V2_1>();
+    }
+
+    #[test]
+    /// OC-R-271 — a script event takes the number after the one a triggered event of the same transaction took.
+    fn ut_script_event_follows_a_triggered_one() {
+        fn check<V: ClientVersion<Cs = CsState>>() {
+            let (mut s, tx) = started(&[1]);
+            let id = tx.as_str().expect("a started transaction");
+            let (_, triggered) =
+                V::triggered_transaction_event(&mut s, id).expect("the transaction runs");
+            let triggered = V::encode_action(&triggered).expect("action encodes");
+            let ev =
+                script_transaction_event::<V>(&mut s, Scope::evse(1, None), serde_json::json!({}))
+                    .expect("the transaction runs");
+            assert_eq!(triggered["seqNo"], 1);
+            assert_eq!(ev["seqNo"], 2);
         }
         check::<ferrowl_ocpp::V2_0_1>();
         check::<ferrowl_ocpp::V2_1>();

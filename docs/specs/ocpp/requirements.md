@@ -526,7 +526,7 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-274** — A script's override (SC-R-042) of a top-level scalar field of a 2.x `TransactionEvent` replaces the value the event carries without that override (OC-R-271, OC-R-272, OC-R-278, OC-E-148).
 
-**OC-R-275** — A `C_OCPP` script's raw 2.x `TransactionEvent` with `eventType=Ended` ends the connector's transaction in the client as the stop shortcut does: the transaction and its transaction-scoped `Charge Limit` are cleared (OC-R-072), the status becomes `Available`, the charging state becomes `Idle` (OC-R-205), and a `StatusNotification` follows (OC-R-215).
+**OC-R-275** — A `C_OCPP` script's raw 2.x `TransactionEvent` with `eventType=Ended` ends the connector's transaction in the client as the stop shortcut does: the transaction and its `TxProfile` profiles are removed (OC-R-072), the status becomes `Available`, the charging state becomes `Idle` (OC-R-205), and a `StatusNotification` follows (OC-R-215).
 
 **OC-R-276** — A `C_OCPP` script's raw `TransactionEvent` for a 2.x connector that has no running transaction when the event is due to be sent is not sent, whatever its `eventType`, and an Error line in the module's log names the connector and the reason (OC-R-180).
 
