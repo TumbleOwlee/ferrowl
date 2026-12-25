@@ -481,8 +481,8 @@ impl<V: Version> OcppSender<V> {
 /// OC-R-122, OC-R-215 — build and send a `StatusNotification` for `scope`'s current connector state.
 /// Called after a transaction-start message succeeds, from both the RFID/operator path
 /// (`ClientView::send_payload`) and an accepted remote-start (`spawn_remote_transaction_start`,
-/// OC-R-070). It also follows every stop message the view sends (OC-R-215). Best-effort: `send_scoped` already records a failure into the message log; there is no
-/// separate diagnostic log write here.
+/// OC-R-070). It also follows every stop message the view sends. Best-effort: `send_scoped` already
+/// records a failure into the message log; there is no separate diagnostic log write here.
 pub(crate) async fn send_status_notification<V: ClientVersion>(
     sender: OcppSender<V>,
     state: &Arc<parking_lot::RwLock<V::Cs>>,

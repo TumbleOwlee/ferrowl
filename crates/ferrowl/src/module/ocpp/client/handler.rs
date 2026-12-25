@@ -421,6 +421,7 @@ mod tests {
 
     /// CSMS handler answering `TransactionEvent`/`StatusNotification` (2.0.1), recording the
     /// ordered list of Call names it receives into `calls` and notifying `notify` once it sees
+    /// `StatusNotification`.
     struct RecordingCsms201 {
         calls: Arc<parking_lot::Mutex<Vec<String>>>,
         notify: Arc<tokio::sync::Notify>,
@@ -992,6 +993,7 @@ mod tests {
 
     /// CSMS handler answering `TransactionEvent`/`StatusNotification` (2.1), recording the ordered
     /// list of Call names it receives into `calls` and notifying `notify` once it sees
+    /// `StatusNotification`.
     struct RecordingCsms21 {
         calls: Arc<parking_lot::Mutex<Vec<String>>>,
         notify: Arc<tokio::sync::Notify>,
