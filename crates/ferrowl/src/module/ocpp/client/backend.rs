@@ -246,6 +246,15 @@ impl<V: Version> OcppClient<V> {
         }
     }
 
+    /// Replaces the connection with a channel of the client's queue size and returns its
+    /// receiving end, so a test reads the queued Calls itself.
+    #[cfg(test)]
+    pub(crate) fn queue_for_test(&self) -> mpsc::Receiver<Command<V>> {
+        let (tx, rx) = mpsc::channel(32);
+        *self.cmd_tx.write() = Some(tx);
+        rx
+    }
+
     /// Shared online flag, for an inbound handler to flip on connect/disconnect.
     pub fn online_handle(&self) -> Arc<AtomicBool> {
         self.online.clone()

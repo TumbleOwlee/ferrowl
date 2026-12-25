@@ -380,21 +380,27 @@ impl<V: Version> Client<V> {
     }
 
     /// Send a Call and await its reply over a cloned command sender, without borrowing the
-    /// [`Client`]. Lets a caller spawn the round-trip off-thread so a non-responding peer never
-    /// blocks the caller. Same semantics as [`Client::call`].
-    pub async fn call_via(
+    /// [`Client`]. The Call is queued when the function is called, and a full queue fails it with
+    /// [`Error::ChannelFull`]. The caller may spawn the returned future, so a non-responding peer
+    /// never blocks it.
+    pub fn call_via(
         cmd_tx: &mpsc::Sender<Command<V>>,
         action: V::Action,
-    ) -> Result<V::Response, Error> {
+    ) -> impl Future<Output = Result<V::Response, Error>> + Send + use<V> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
-            .send(Command::SendActionAwait(action, reply_tx))
-            .await
-            .map_err(|_| Error::ChannelClosed)?;
-        match reply_rx.await {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(call_err)) => Err(Error::Call(call_err)),
-            Err(_) => Err(Error::ChannelClosed),
+        let queued = cmd_tx
+            .try_send(Command::SendActionAwait(action, reply_tx))
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => Error::ChannelFull,
+                mpsc::error::TrySendError::Closed(_) => Error::ChannelClosed,
+            });
+        async move {
+            queued?;
+            match reply_rx.await {
+                Ok(Ok(response)) => Ok(response),
+                Ok(Err(call_err)) => Err(Error::Call(call_err)),
+                Err(_) => Err(Error::ChannelClosed),
+            }
         }
     }
 
@@ -442,13 +448,16 @@ impl<V: Version> Client<V> {
 mod tests {
     use super::CsActionHandler;
     use super::{AttemptOutcome, AttemptResult, ClientBuilder, Config, classify_attempt};
+    use super::{COMMAND_CHANNEL_CAP, Client, Command};
+    use crate::action::Version;
     use crate::error::{CallError, Error};
     use crate::log::LogFn;
     use crate::security::new_self_signed_cache;
     use crate::{Action16, CallErrorCode, Response16, V1_6};
+    use std::marker::PhantomData;
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::sync::RwLock;
+    use tokio::sync::{RwLock, mpsc};
 
     /// OC-R-105 — a failed dial never resets the backoff (no handshake ever completed), but the
     /// caller's freshly-read `reconnect` flag still passes through unchanged.
@@ -666,5 +675,63 @@ mod tests {
         queued.push_back(TestCmd::Other(7));
         let mut commands = super::Commands::new(&mut rx2, queued);
         assert_eq!(commands.recv().await, Some(TestCmd::Other(7)));
+    }
+
+    fn heartbeat() -> Action16 {
+        V1_6::default_action("Heartbeat").expect("Heartbeat has a default")
+    }
+
+    fn full_queue() -> (mpsc::Sender<Command<V1_6>>, mpsc::Receiver<Command<V1_6>>) {
+        let (tx, rx) = mpsc::channel(COMMAND_CHANNEL_CAP);
+        for _ in 0..32 {
+            tx.try_send(Command::SendAction(heartbeat()))
+                .expect("a free place");
+        }
+        (tx, rx)
+    }
+
+    /// OC-R-277 — the Call is on the queue before its answer is awaited.
+    #[tokio::test]
+    async fn ut_call_via_queues_before_the_answer_is_awaited() {
+        let (tx, mut rx) = mpsc::channel(COMMAND_CHANNEL_CAP);
+        let _answer = Client::<V1_6>::call_via(&tx, heartbeat());
+
+        assert!(matches!(rx.try_recv(), Ok(Command::SendActionAwait(..))));
+    }
+
+    /// OC-E-149 — a Call that finds 32 unsent messages fails at once.
+    #[tokio::test]
+    async fn ut_call_via_fails_at_once_on_a_full_queue() {
+        let (tx, rx) = full_queue();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            Client::<V1_6>::call_via(&tx, heartbeat()),
+        )
+        .await
+        .expect("does not wait for a free place");
+        assert!(matches!(result, Err(Error::ChannelFull)));
+
+        drop(rx);
+        let result = Client::<V1_6>::call_via(&tx, heartbeat()).await;
+        assert!(matches!(result, Err(Error::ChannelClosed)));
+    }
+
+    /// OC-E-026 — a sender other than `call_via` waits for a free place.
+    #[tokio::test]
+    async fn ut_notify_waits_on_a_full_queue() {
+        let (tx, mut rx) = full_queue();
+        let client = Client::<V1_6> {
+            cmd_tx: tx,
+            handle: None,
+            _v: PhantomData,
+        };
+
+        let waiting =
+            tokio::time::timeout(Duration::from_millis(50), client.notify(heartbeat())).await;
+        assert!(waiting.is_err());
+
+        rx.recv().await.expect("a queued command");
+        client.notify(heartbeat()).await.expect("a free place");
     }
 }

@@ -3517,4 +3517,35 @@ mod tests {
         assert_eq!(count_calls(&csms, "Heartbeat"), 0);
         assert_eq!(count_calls(&csms, "MeterValues"), 0);
     }
+
+    /// OC-E-149 — a message that finds the queue full is logged as a failed send.
+    #[tokio::test]
+    async fn ut_message_on_a_full_queue_is_logged() {
+        let mut v = client_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, 0);
+        let _rx = v.backend.queue_for_test();
+        for _ in 0..33 {
+            v.runtime.action_queue.lock().push_back((
+                Scope::CS,
+                "Heartbeat".to_string(),
+                serde_json::json!({}),
+            ));
+        }
+        ModuleView::refresh(&mut v).await;
+
+        let line = "Heartbeat failed: too many unsent messages";
+        let log = v.log.clone();
+        wait_until_async(
+            "the full queue is logged",
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_secs(10),
+            async || {
+                let lines = lines_of(&log).await;
+                lines
+                    .contains(&(Level::Error, line.to_string()))
+                    .then_some(())
+            },
+        )
+        .await;
+        assert_eq!(count(&lines_of(&v.log).await, line), 1);
+    }
 }
