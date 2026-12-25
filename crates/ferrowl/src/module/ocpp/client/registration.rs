@@ -50,6 +50,7 @@ pub struct Registration {
     /// `None` with a status other than `Accepted` means a boot is in flight, or none is wanted
     /// while disconnected.
     next_boot: Option<Instant>,
+    auto_boot: bool,
 }
 
 impl Registration {
@@ -72,6 +73,15 @@ impl Registration {
 
     pub fn connection(&self) -> u64 {
         self.connection
+    }
+
+    /// Whether the automatic boot (OC-R-227) is on for this client.
+    pub fn auto_boot(&self) -> bool {
+        self.auto_boot
+    }
+
+    pub fn set_auto_boot(&mut self, on: bool) {
+        self.auto_boot = on;
     }
 
     pub fn heartbeat_secs(&self) -> Option<u64> {

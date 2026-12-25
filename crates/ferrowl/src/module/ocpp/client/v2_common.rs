@@ -19,7 +19,7 @@ use crate::module::ocpp::client::backend::rfc3339_now;
 use crate::module::ocpp::client::charging::ClearCriteria;
 use crate::module::ocpp::client::config::ConfigKey;
 use crate::module::ocpp::client::registration::Registration;
-use crate::module::ocpp::client::v2_0_1::state::{ChargingState, CsState};
+use crate::module::ocpp::client::v2_0_1::state::{ChargingState, ConnectorState, CsState};
 use crate::module::ocpp::client::view::{
     ClientState, EditField, EditKind, EditOverlay, NvRowData, PHASE_CHOICES, ResolvedEdit, choice,
     number, parse_id, text_input,
@@ -478,8 +478,26 @@ pub(crate) fn rollback_tx(s: &mut CsState, scope: Scope, started_tx: Option<&str
 pub(crate) fn active_meter_scopes(s: &CsState) -> Vec<Scope> {
     s.connectors
         .iter()
-        .filter(|c| c.transaction_id.is_some() && c.tx_confirmed)
+        .filter(|c| has_live_tx(c))
         .map(|c| Scope::evse(c.evse_id, None))
+        .collect()
+}
+
+fn has_live_tx(c: &ConnectorState) -> bool {
+    c.transaction_id.is_some() && c.tx_confirmed
+}
+
+/// The IDs of the live transactions on `connectors`, in that order.
+pub(crate) fn live_transactions(s: &CsState, connectors: &[ConnectorRef]) -> Vec<String> {
+    connectors
+        .iter()
+        .filter_map(|r| {
+            s.connectors
+                .iter()
+                .find(|c| Some(c.evse_id) == r.evse && c.connector_id == r.connector)
+        })
+        .filter(|c| has_live_tx(c))
+        .filter_map(|c| c.transaction_id.clone())
         .collect()
 }
 
@@ -785,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-126 — a transaction started over a running one removes the older `TxProfile` profiles.
+    /// OC-E-139 — a transaction started over a running one removes the older `TxProfile` profiles.
     fn ut_new_transaction_drops_the_older_tx_profiles() {
         let mut s = state_with(&[1]);
         start_event(&mut s, Scope::evse(1, None));
@@ -798,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-124 — a removed connector takes its profiles along, those for EVSE 0 stay.
+    /// OC-E-137 — a removed connector takes its profiles along, those for EVSE 0 stay.
     fn ut_removed_connector_takes_its_profiles_along() {
         let station = profile(3, Purpose::ChargingStationMaxProfile, 0, "");
         let other = profile(4, Purpose::TxDefaultProfile, 2, "");
@@ -818,7 +836,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-124 — while another connector has the EVSE ID, only the removed one's `TxProfile` goes.
+    /// OC-E-137 — while another connector has the EVSE ID, only the removed one's `TxProfile` goes.
     fn ut_removed_connector_with_a_shared_id_drops_only_its_tx_profiles() {
         let default = profile(2, Purpose::TxDefaultProfile, 1, "");
         let mut s = state_with(&[1, 2]);
@@ -850,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-070, OC-E-127 — a failed start rolls the connector back to available with no transaction
+    /// OC-R-070, OC-E-140 — a failed start rolls the connector back to available with no transaction
     /// and removes its `TxProfile`.
     fn ut_rollback_tx_reverts_started_connector() {
         let mut s = state_with(&[1]);

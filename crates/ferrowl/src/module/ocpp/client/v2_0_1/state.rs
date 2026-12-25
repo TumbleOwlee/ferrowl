@@ -631,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-238, OC-R-240 — the row and the field show the lowest limit with its unit, without a
+    /// OC-R-258, OC-R-260 — the row and the field show the lowest limit with its unit, without a
     /// running transaction, and are empty when there is none.
     fn ut_effective_limit_row_and_field() {
         let mut s = CsState::default();
@@ -664,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-247 — the conversion counts the phases `Used Phases` names.
+    /// OC-R-267 — the conversion counts the phases `Used Phases` names.
     fn ut_limits_count_the_used_phases() {
         let mut s = CsState::default();
         install(&mut s, 1, general(Purpose::TxDefaultProfile), a(10.0));

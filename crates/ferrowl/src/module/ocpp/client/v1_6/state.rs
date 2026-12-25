@@ -566,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-238 — the row and the field show the lowest limit with its unit, without a running
+    /// OC-R-258 — the row and the field show the lowest limit with its unit, without a running
     /// transaction, and are empty when there is none.
     fn ut_effective_limit_row_and_field() {
         let mut s = CsState::default();
@@ -599,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-247 — the conversion counts the phases `Used Phases` names.
+    /// OC-R-267 — the conversion counts the phases `Used Phases` names.
     fn ut_limits_count_the_used_phases() {
         let mut s = CsState::default();
         install(&mut s, 1, general(Purpose::TxDefaultProfile), a(10.0));
@@ -620,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-125 — a changed `Connector ID` leaves the profiles on the old ID.
+    /// OC-E-138 — a changed `Connector ID` leaves the profiles on the old ID.
     fn ut_profiles_keep_the_old_connector_id() {
         let mut s = CsState::default();
         install(&mut s, 1, general(Purpose::TxDefaultProfile), a(16.0));

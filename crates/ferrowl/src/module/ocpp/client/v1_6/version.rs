@@ -10,7 +10,8 @@ use std::sync::atomic::AtomicBool;
 use parking_lot::RwLock;
 
 use ferrowl_lua::module::ValueType;
-use ferrowl_ocpp::V1_6;
+use ferrowl_ocpp::v1_6::types::ReadingContext;
+use ferrowl_ocpp::{Action16, V1_6};
 
 use crate::module::ocpp::action_dialog::ActionSpec;
 use crate::module::ocpp::client::backend::{Messages, OcppSender, rfc3339_now};
@@ -314,6 +315,16 @@ impl ClientVersion for V1_6 {
     fn connector_status_payload(s: &CsState, connector_id: i64) -> Option<serde_json::Value> {
         s.connector(connector_id)
             .map(|c| status_notification(c.connector_id, &c.status))
+    }
+
+    fn mark_triggered(action: &mut Self::Action) {
+        if let Action16::MeterValues(req) = action {
+            for value in &mut req.meter_value {
+                for sample in &mut value.sampled_value {
+                    sample.context = Some(ReadingContext::Trigger);
+                }
+            }
+        }
     }
 
     fn state_payload(s: &CsState, name: &str, scope: Scope) -> serde_json::Value {
@@ -658,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-126 — a transaction started over a running one removes the older `TxProfile` profiles.
+    /// OC-E-139 — a transaction started over a running one removes the older `TxProfile` profiles.
     fn ut_new_transaction_drops_the_older_tx_profiles() {
         let default = profile(2, Purpose::TxDefaultProfile, 1);
         let mut s = state_with(&[1]);
@@ -674,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-124 — a removed connector takes its profiles along, those for connector 0 stay.
+    /// OC-E-137 — a removed connector takes its profiles along, those for connector 0 stay.
     fn ut_removed_connector_takes_its_profiles_along() {
         let station = profile(3, Purpose::ChargingStationMaxProfile, 0);
         let other = profile(4, Purpose::TxDefaultProfile, 2);
@@ -691,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-124 — while another connector has the ID, only the removed one's `TxProfile` goes.
+    /// OC-E-137 — while another connector has the ID, only the removed one's `TxProfile` goes.
     fn ut_removed_connector_with_a_shared_id_drops_only_its_tx_profiles() {
         let default = profile(2, Purpose::TxDefaultProfile, 1);
         let mut s = state_with(&[1, 2]);

@@ -3,10 +3,11 @@
 //! `Action201` enum, reads typed request fields, mutates the shared [`CsState`], and builds typed
 //! `rust_ocpp::v2_0_1` responses; no `serde_json::Value` is touched, except that the meter samples
 //! of a stop report come from the connector's `meter_value_json`. GetVariables is answered from
-//! the variable store, SetVariables writes it, Reset mutates state, EVSE-scoped Calls are simulated
-//! against the connector on the targeted EVSE, and every other inbound Call is default-accepted
-//! (see `UNHANDLED.md`). The 2.1 twin (`v2_1/inbound.rs`) is a deliberate near-copy — identical
-//! decision logic over the 2.1 types.
+//! the variable store, SetVariables writes it, Reset mutates state, a TriggerMessage sends the
+//! requested messages after its answer, EVSE-scoped Calls are simulated against the connector on
+//! the targeted EVSE, and every other inbound Call is default-accepted (OC-R-064). The
+//! 2.1 twin (`v2_1/inbound.rs`) is a deliberate near-copy — identical decision logic over the 2.1
+//! types.
 
 use std::sync::Arc;
 
@@ -20,11 +21,13 @@ use ferrowl_ocpp::v2_0_1::enumerations::charging_profile_status::ChargingProfile
 use ferrowl_ocpp::v2_0_1::enumerations::charging_rate_unit::ChargingRateUnitEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::clear_charging_profile_status::ClearChargingProfileStatusEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::get_variable_status::GetVariableStatusEnumType;
+use ferrowl_ocpp::v2_0_1::enumerations::message_trigger::MessageTriggerEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::operational_status::OperationalStatusEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::reason::ReasonEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::reset_status::ResetStatusEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::set_variable_status::SetVariableStatusEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::transaction_event::TransactionEventEnumType;
+use ferrowl_ocpp::v2_0_1::enumerations::trigger_message_status::TriggerMessageStatusEnumType;
 use ferrowl_ocpp::v2_0_1::enumerations::trigger_reason::TriggerReasonEnumType;
 use ferrowl_ocpp::v2_0_1::messages::clear_charging_profile::ClearChargingProfileResponse;
 use ferrowl_ocpp::v2_0_1::messages::get_variables::GetVariablesResponse;
@@ -34,17 +37,20 @@ use ferrowl_ocpp::v2_0_1::messages::set_charging_profile::{
 };
 use ferrowl_ocpp::v2_0_1::messages::set_variables::SetVariablesResponse;
 use ferrowl_ocpp::v2_0_1::messages::transaction_event::TransactionEventRequest;
+use ferrowl_ocpp::v2_0_1::messages::trigger_message::TriggerMessageResponse;
 use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType as CommonPurpose;
 use ferrowl_ocpp::v2_1::enumerations::charging_rate_unit::ChargingRateUnitEnumType as CommonRateUnit;
 use ferrowl_ocpp::{Action201, CallError, CallErrorCode, Response201, V2_0_1, Version};
 
-use crate::module::ocpp::client::backend::{OcppSender, StopReport, rfc3339_now};
+use crate::module::ocpp::client::backend::{AfterAnswer, OcppSender, StopReport, rfc3339_now};
 use crate::module::ocpp::client::charging::{
     Assignment, ChargingProfile, ClearCriteria, Limit, ProfileStore,
 };
 use crate::module::ocpp::client::config::ConfigKey;
 use crate::module::ocpp::client::handler::Inbound;
+use crate::module::ocpp::client::trigger::TriggeredMessage;
 use crate::module::ocpp::client::v2_0_1::state::{ChargingState, ConnectorState, CsState};
+use crate::module::ocpp::client::v2_common::live_transactions;
 use crate::module::ocpp::lock::{with_state, with_state_mut};
 use crate::module::ocpp::scope::Scope;
 
@@ -176,7 +182,7 @@ impl Inbound for V2_0_1 {
         state: &Arc<RwLock<CsState>>,
         sender: &OcppSender<V2_0_1>,
         action: &Action201,
-        stops: &mut Vec<StopReport<V2_0_1>>,
+        after: &mut Vec<AfterAnswer<V2_0_1>>,
     ) -> (Result<Response201, CallError>, String) {
         match action {
             Action201::GetVariables(req) => with_state(state, |s| {
@@ -258,12 +264,15 @@ impl Inbound for V2_0_1 {
                     .iter_mut()
                     .filter(|c| evse.is_none_or(|e| c.evse_id == e))
                 {
-                    stops.extend(stop_report(
-                        c,
-                        profiles,
-                        TriggerReasonEnumType::ResetCommand,
-                        ReasonEnumType::ImmediateReset,
-                    ));
+                    after.extend(
+                        stop_report(
+                            c,
+                            profiles,
+                            TriggerReasonEnumType::ResetCommand,
+                            ReasonEnumType::ImmediateReset,
+                        )
+                        .map(AfterAnswer::Stop),
+                    );
                     c.status = "Available".to_string();
                     c.session_energy = 0.0;
                     c.charging_state = ChargingState::Idle;
@@ -415,12 +424,15 @@ impl Inbound for V2_0_1 {
                         .find(|c| c.transaction_id.as_deref() == Some(tx.as_str()))
                     {
                         Some(c) => {
-                            stops.extend(stop_report(
-                                c,
-                                profiles,
-                                TriggerReasonEnumType::RemoteStop,
-                                ReasonEnumType::Remote,
-                            ));
+                            after.extend(
+                                stop_report(
+                                    c,
+                                    profiles,
+                                    TriggerReasonEnumType::RemoteStop,
+                                    ReasonEnumType::Remote,
+                                )
+                                .map(AfterAnswer::Stop),
+                            );
                             format!("stopped tx {tx} on evse {}", c.evse_id)
                         }
                         None => format!("no active tx {tx}"),
@@ -472,6 +484,63 @@ impl Inbound for V2_0_1 {
                 let resp = V2_0_1::default_response("UnlockConnector")
                     .expect("UnlockConnector is a known action");
                 (Ok(resp), context)
+            }),
+            Action201::TriggerMessage(req) => with_state(state, |s| {
+                let evse = req.evse.as_ref().map(|e| i64::from(e.id));
+                let connector = req
+                    .evse
+                    .as_ref()
+                    .and_then(|e| e.connector_id)
+                    .map(i64::from);
+                let targets = TriggeredMessage::targets::<V2_0_1>(s, evse, connector);
+                let messages: Option<Vec<_>> = match req.requested_message {
+                    MessageTriggerEnumType::BootNotification => {
+                        Some(vec![TriggeredMessage::BootNotification])
+                    }
+                    MessageTriggerEnumType::Heartbeat => Some(vec![TriggeredMessage::Heartbeat]),
+                    MessageTriggerEnumType::MeterValues => Some(
+                        targets
+                            .into_iter()
+                            .map(TriggeredMessage::MeterValues)
+                            .collect(),
+                    ),
+                    MessageTriggerEnumType::StatusNotification => Some(
+                        targets
+                            .into_iter()
+                            .map(TriggeredMessage::StatusNotification)
+                            .collect(),
+                    ),
+                    MessageTriggerEnumType::TransactionEvent => Some(
+                        live_transactions(s, &targets)
+                            .into_iter()
+                            .map(|transaction_id| TriggeredMessage::TransactionEvent {
+                                transaction_id,
+                            })
+                            .collect(),
+                    ),
+                    _ => None,
+                };
+                let (status, context) = match &messages {
+                    None => (
+                        TriggerMessageStatusEnumType::NotImplemented,
+                        "trigger not implemented",
+                    ),
+                    Some(m) if m.is_empty() => {
+                        (TriggerMessageStatusEnumType::Rejected, "nothing to trigger")
+                    }
+                    Some(_) => (TriggerMessageStatusEnumType::Accepted, "trigger accepted"),
+                };
+                after.extend(messages.into_iter().flatten().map(AfterAnswer::Trigger));
+                (
+                    Ok(Response201::TriggerMessage(Box::new(
+                        TriggerMessageResponse {
+                            status,
+                            status_info: None,
+                            custom_data: None,
+                        },
+                    ))),
+                    context.to_string(),
+                )
             }),
             other => {
                 let name = V2_0_1::action_name(other);

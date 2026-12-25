@@ -519,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-238, OC-R-242, OC-E-122 — a script reads the limit fields and cannot set them.
+    /// OC-R-258, OC-R-262, OC-E-135 — a script reads the limit fields and cannot set them.
     fn ut_limit_fields_are_not_settable() {
         use crate::module::ocpp::client::charging::{Assignment, ChargingProfile, Limit};
         use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType as Purpose;
@@ -579,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-242, OC-E-122 — a 2.x script reads `External Charge Limit` and cannot set it.
+    /// OC-R-262, OC-E-135 — a 2.x script reads `External Charge Limit` and cannot set it.
     fn ut_v2_external_limit_field_is_not_settable() {
         use crate::module::ocpp::client::charging::{Assignment, ChargingProfile, Limit};
         use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType as Purpose;

@@ -199,6 +199,19 @@ pub trait ClientVersion: Version + Sized + 'static {
     /// has it any more.
     fn connector_status_payload(s: &Self::Cs, connector_id: i64) -> Option<serde_json::Value>;
 
+    /// Sets the reading context `Trigger` on every meter sample, and in 2.x the boot reason
+    /// `Triggered`.
+    fn mark_triggered(action: &mut Self::Action);
+
+    /// The `Updated` event of this transaction and the log scope of the connector that holds it.
+    /// `None` when no connector holds it any more (2.x only).
+    fn triggered_transaction_event(
+        _s: &mut Self::Cs,
+        _transaction_id: &str,
+    ) -> Option<(Scope, Self::Action)> {
+        None
+    }
+
     /// Build a `TransactionEvent(Started)` for `scope`, minting a tx id (2.0.1 only).
     fn start_event(_s: &mut Self::Cs, _scope: Scope) -> serde_json::Value {
         serde_json::json!({})
@@ -995,7 +1008,7 @@ mod tests {
     /// The connector state-table row order and `V::conn_edit_field` must stay in lockstep, with the
     /// only unmapped rows being the read-only ones in [`READONLY_CONN_ROWS`].
     #[test]
-    /// OC-R-238, OC-R-242 — the limit rows have no edit field, so the operator cannot change them.
+    /// OC-R-258, OC-R-262 — the limit rows have no edit field, so the operator cannot change them.
     fn edit_field_conn_rows_align_v1_6() {
         use crate::module::ocpp::client::v1_6::state::ConnectorState;
         let rows = ConnectorState::new(1).rows(&Default::default());
@@ -1013,7 +1026,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-238, OC-R-242 — the limit rows have no edit field, so the operator cannot change them.
+    /// OC-R-258, OC-R-262 — the limit rows have no edit field, so the operator cannot change them.
     fn edit_field_conn_rows_align_v2_0_1() {
         use crate::module::ocpp::client::v2_0_1::state::ConnectorState;
         let rows = ConnectorState::new(1, 1).rows(&Default::default());

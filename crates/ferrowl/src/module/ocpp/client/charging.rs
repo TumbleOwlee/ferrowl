@@ -276,7 +276,7 @@ mod tests {
         store.profiles.iter().map(|p| p.id).collect()
     }
 
-    /// OC-R-231 — a profile replaces the stored one with the same ID.
+    /// OC-R-251 — a profile replaces the stored one with the same ID.
     #[test]
     fn ut_install_replaces_same_id() {
         let store = store([
@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(limits(&store, 1).default, None);
     }
 
-    /// OC-R-231 — a profile replaces the stored one with the same purpose, stack level and target.
+    /// OC-R-251 — a profile replaces the stored one with the same purpose, stack level and target.
     #[test]
     fn ut_install_replaces_same_purpose_level_and_target() {
         let store = store([
@@ -299,7 +299,7 @@ mod tests {
         assert_eq!(limits(&store, 1).default, Some(a(6.0)));
     }
 
-    /// OC-R-231 — a profile that differs in ID and in level, target or purpose replaces nothing.
+    /// OC-R-251 — a profile that differs in ID and in level, target or purpose replaces nothing.
     #[test]
     fn ut_install_keeps_other_level_target_or_purpose() {
         let store = store([
@@ -316,7 +316,7 @@ mod tests {
         assert_eq!(ids(&store), [1, 2, 3, 4]);
     }
 
-    /// OC-R-232 — valid from the start until the duration ends, without a duration for good.
+    /// OC-R-252 — valid from the start until the duration ends, without a duration for good.
     #[test]
     fn ut_profile_is_valid_from_start_to_end_of_duration() {
         let mut p = profile(1, general(Purpose::TxDefaultProfile, 1), 0, a(16.0));
@@ -329,7 +329,7 @@ mod tests {
         assert!(p.is_valid_at(i64::MAX));
     }
 
-    /// OC-R-233 — `validFrom` and `validTo` bound the validity.
+    /// OC-R-253 — `validFrom` and `validTo` bound the validity.
     #[test]
     fn ut_valid_from_and_valid_to_bound_validity() {
         let mut p = profile(1, general(Purpose::TxDefaultProfile, 1), 0, a(16.0));
@@ -341,7 +341,7 @@ mod tests {
         assert!(!p.is_valid_at(T0 + 20));
     }
 
-    /// OC-R-234 — the valid profile with the highest stack level sets each purpose's limit.
+    /// OC-R-254 — the valid profile with the highest stack level sets each purpose's limit.
     #[test]
     fn ut_highest_valid_stack_level_sets_the_limit() {
         let mut ended = profile(3, general(Purpose::TxDefaultProfile, 1), 2, a(32.0));
@@ -371,7 +371,7 @@ mod tests {
         assert_eq!(got.external, Some(a(25.0)));
     }
 
-    /// OC-R-234 — a purpose without a valid profile for the connector has no limit.
+    /// OC-R-254 — a purpose without a valid profile for the connector has no limit.
     #[test]
     fn ut_no_valid_profile_gives_no_limit() {
         let mut future = profile(1, general(Purpose::TxDefaultProfile, 1), 0, a(16.0));
@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(store.limits(1, T0 + 1, 230.0, 3).default, Some(a(16.0)));
     }
 
-    /// OC-R-235 — a profile for connector or EVSE 0 applies to every connector.
+    /// OC-R-255 — a profile for connector or EVSE 0 applies to every connector.
     #[test]
     fn ut_profile_for_zero_applies_to_every_connector() {
         let store = store([profile(
@@ -402,7 +402,7 @@ mod tests {
         assert_eq!(limits(&store, 2).max, Some(a(10.0)));
     }
 
-    /// OC-R-237 — on equal stack level the specific profile wins, in either install order.
+    /// OC-R-257 — on equal stack level the specific profile wins, in either install order.
     #[test]
     fn ut_specific_profile_wins_tie_over_zero() {
         let zero = profile(1, general(Purpose::TxDefaultProfile, 0), 1, a(6.0));
@@ -412,7 +412,7 @@ mod tests {
         }
     }
 
-    /// OC-R-237 — the tie rule does not outrank the stack level.
+    /// OC-R-257 — the tie rule does not outrank the stack level.
     #[test]
     fn ut_higher_level_for_zero_beats_specific() {
         let store = store([
@@ -422,7 +422,7 @@ mod tests {
         assert_eq!(limits(&store, 1).default, Some(a(6.0)));
     }
 
-    /// OC-R-239 — a valid `TxProfile` takes the default limit out of the effective limit.
+    /// OC-R-259 — a valid `TxProfile` takes the default limit out of the effective limit.
     #[test]
     fn ut_tx_limit_replaces_default_in_effective() {
         let mut txp = profile(2, tx(1, "7"), 0, a(16.0));
@@ -438,7 +438,7 @@ mod tests {
         );
     }
 
-    /// OC-R-240 — A and W limits are compared, and the lowest keeps its own unit.
+    /// OC-R-260 — A and W limits are compared, and the lowest keeps its own unit.
     #[test]
     fn ut_effective_compares_across_units() {
         // 16 A at 230 V on 3 phases is 11040 W.
@@ -456,7 +456,7 @@ mod tests {
         }
     }
 
-    /// OC-R-247 — W equals A times voltage times the number of phases.
+    /// OC-R-267 — W equals A times voltage times the number of phases.
     #[test]
     fn ut_conversion_uses_voltage_and_phase_count() {
         let store = store([
@@ -472,7 +472,7 @@ mod tests {
         assert_eq!(store.limits(1, T0, 230.0, 3).effective, Some(w(3000.0)));
     }
 
-    /// OC-E-118 — a profile that has ended on arrival is stored and never valid.
+    /// OC-E-131 — a profile that has ended on arrival is stored and never valid.
     #[test]
     fn ut_already_ended_profile_is_never_valid() {
         let mut p = profile(1, general(Purpose::TxDefaultProfile, 1), 0, a(16.0));
@@ -485,7 +485,7 @@ mod tests {
         assert_eq!(limits(&store, 1), ConnectorLimits::default());
     }
 
-    /// OC-E-119 — without voltage or phases only the A limits are compared, and W limits alone
+    /// OC-E-132 — without voltage or phases only the A limits are compared, and W limits alone
     /// still give the lowest one.
     #[test]
     fn ut_zero_voltage_or_phases_drops_watt_limits() {
@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(watts.limits(1, T0, 0.0, 0).effective, Some(w(3000.0)));
     }
 
-    /// OC-E-121 — clearing target 0 keeps the profiles of single connectors.
+    /// OC-E-134 — clearing target 0 keeps the profiles of single connectors.
     #[test]
     fn ut_clear_for_zero_keeps_specific_profiles() {
         let mut store = store([
@@ -562,7 +562,7 @@ mod tests {
         assert_eq!(ids(&store), [0i64; 0]);
     }
 
-    /// OC-R-238 — the external limit is the effective one when it is the lowest.
+    /// OC-R-258 — the external limit is the effective one when it is the lowest.
     #[test]
     fn ut_external_limit_can_be_the_lowest() {
         let store = store([

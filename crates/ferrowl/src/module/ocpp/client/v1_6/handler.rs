@@ -3,9 +3,10 @@
 //! simulated against the targeted connector (or charge-point-wide for connectorId 0): ReserveNow /
 //! CancelReservation (matched by reservationId), ChangeAvailability (status), Remote Start/Stop
 //! (transaction), SetChargingProfile / ClearChargingProfile (the stored charging profiles),
-//! UnlockConnector. Every other
-//! inbound Call is default-accepted (see `UNHANDLED.md`). Each inbound Call and our reply are recorded.
+//! UnlockConnector. Every other inbound Call is default-accepted (OC-R-064). Each inbound Call and
+//! our reply are recorded.
 //! A Remote Stop or Reset also reports each transaction it ends to the CSMS.
+//! A `TriggerMessage` sends the requested messages after its answer.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -23,21 +24,24 @@ use ferrowl_ocpp::v1_6::messages::set_charging_profile::{
     SetChargingProfileRequest, SetChargingProfileResponse,
 };
 use ferrowl_ocpp::v1_6::messages::stop_transaction::StopTransactionRequest;
+use ferrowl_ocpp::v1_6::messages::trigger_message::TriggerMessageResponse;
 use ferrowl_ocpp::v1_6::types::{
     AvailabilityType, ChargingProfilePurposeType, ChargingProfileStatus, ChargingRateUnitType,
-    ClearChargingProfileStatus, ConfigurationStatus, KeyValue, Reason, ResetRequestStatus,
-    ResetResponseStatus,
+    ClearChargingProfileStatus, ConfigurationStatus, KeyValue, MessageTrigger, Reason,
+    ResetRequestStatus, ResetResponseStatus, TriggerMessageStatus,
 };
 use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType;
 use ferrowl_ocpp::v2_1::enumerations::charging_rate_unit::ChargingRateUnitEnumType;
 use ferrowl_ocpp::{Action16, CallError, CallErrorCode, Response16, V1_6, Version};
 
 use crate::module::ocpp::client::backend::{
-    Dir, Messages, OcppMessage, OcppSender, StopReport, push_capped, rfc3339_now, send_stop_reports,
+    AfterAnswer, Dir, Messages, OcppMessage, OcppSender, StopReport, push_capped, rfc3339_now,
+    send_after_answer,
 };
 use crate::module::ocpp::client::charging::{
     Assignment, ChargingProfile, ClearCriteria, Limit, ProfileStore,
 };
+use crate::module::ocpp::client::trigger::TriggeredMessage;
 use crate::module::ocpp::client::v1_6::state::{ConnectorState, CsState};
 use crate::module::ocpp::lock::HasState;
 use crate::module::ocpp::scope::Scope;
@@ -217,7 +221,7 @@ impl CsStateHandler {
     fn respond(
         &self,
         action: &Action16,
-        stops: &mut Vec<StopReport<V1_6>>,
+        after: &mut Vec<AfterAnswer<V1_6>>,
     ) -> (Result<Response16, CallError>, String) {
         match action {
             Action16::GetConfiguration(req) => self.with_state(|state| {
@@ -279,7 +283,9 @@ impl CsStateHandler {
                         ..
                     } = state;
                     for c in connectors {
-                        stops.extend(stop_report(c, profiles, reason.clone()));
+                        after.extend(
+                            stop_report(c, profiles, reason.clone()).map(AfterAnswer::Stop),
+                        );
                         c.status = "Available".to_string();
                         c.session_energy = 0.0;
                     }
@@ -421,7 +427,9 @@ impl CsStateHandler {
                     let context = match connectors.iter_mut().find(|c| c.transaction_id == Some(tx))
                     {
                         Some(c) => {
-                            stops.extend(stop_report(c, profiles, Reason::Remote));
+                            after.extend(
+                                stop_report(c, profiles, Reason::Remote).map(AfterAnswer::Stop),
+                            );
                             format!("stopped tx {tx} on connector {}", c.connector_id)
                         }
                         None => format!("no active tx {tx}"),
@@ -461,6 +469,49 @@ impl CsStateHandler {
                     .expect("UnlockConnector is a known action");
                 (Ok(resp), format!("connector {} unlocked", req.connector_id))
             }),
+            Action16::TriggerMessage(req) => {
+                let targets = || {
+                    let connector = req.connector_id.map(i64::from);
+                    self.with_state(|s| TriggeredMessage::targets::<V1_6>(s, None, connector))
+                };
+                let messages: Option<Vec<_>> = match req.requested_message {
+                    MessageTrigger::BootNotification => {
+                        Some(vec![TriggeredMessage::BootNotification])
+                    }
+                    MessageTrigger::Heartbeat => Some(vec![TriggeredMessage::Heartbeat]),
+                    MessageTrigger::MeterValues => Some(
+                        targets()
+                            .into_iter()
+                            .map(TriggeredMessage::MeterValues)
+                            .collect(),
+                    ),
+                    MessageTrigger::StatusNotification => Some(
+                        targets()
+                            .into_iter()
+                            .map(TriggeredMessage::StatusNotification)
+                            .collect(),
+                    ),
+                    MessageTrigger::DiagnosticsStatusNotification
+                    | MessageTrigger::FirmwareStatusNotification => None,
+                };
+                let (status, context) = match &messages {
+                    None => (
+                        TriggerMessageStatus::NotImplemented,
+                        "trigger not implemented",
+                    ),
+                    Some(m) if m.is_empty() => {
+                        (TriggerMessageStatus::Rejected, "nothing to trigger")
+                    }
+                    Some(_) => (TriggerMessageStatus::Accepted, "trigger accepted"),
+                };
+                after.extend(messages.into_iter().flatten().map(AfterAnswer::Trigger));
+                (
+                    Ok(Response16::TriggerMessage(Box::new(
+                        TriggerMessageResponse { status },
+                    ))),
+                    context.to_string(),
+                )
+            }
             other => {
                 let name = V1_6::action_name(other);
                 match V1_6::default_response(name) {
@@ -497,7 +548,7 @@ impl CsActionHandler<V1_6> for CsStateHandler {
         // read guard before `respond()` runs (which takes its own write lock) — holding both
         // deadlocks.
         let unknown = self.with_state(|s| unknown_connector(&request, s));
-        let mut stops = Vec::new();
+        let mut after = Vec::new();
         let (result, context) = match unknown {
             Some(id) => (
                 Err(CallError::new(
@@ -506,7 +557,7 @@ impl CsActionHandler<V1_6> for CsStateHandler {
                 )),
                 format!("unknown connector {id}"),
             ),
-            None => self.respond(&action, &mut stops),
+            None => self.respond(&action, &mut after),
         };
         let reply_payload = match &result {
             Ok(resp) => encode_response_or_log::<V1_6>(resp),
@@ -515,11 +566,11 @@ impl CsActionHandler<V1_6> for CsStateHandler {
         let ok = result.is_ok();
         let scope = inbound_scope(&request);
         let messages = self.messages.clone();
-        let follow_up = (!stops.is_empty()).then(|| {
-            Box::pin(send_stop_reports(
+        let follow_up = (!after.is_empty()).then(|| {
+            Box::pin(send_after_answer(
                 self.sender.clone(),
                 self.state.clone(),
-                stops,
+                after,
             )) as FollowUp
         });
         async move {
@@ -1182,7 +1233,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-234 — each limit of a connector comes from the profile of its purpose.
+    /// OC-R-254 — each limit of a connector comes from the profile of its purpose.
     fn ut_set_charging_profile_routes_by_purpose() {
         let h = handler_with(live_two_connectors());
         install(&h, set_profile(1, 1, "TxProfile", 0, 16.0));
@@ -1195,7 +1246,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-230 — every field of an accepted profile is stored, the time of receipt as the start
+    /// OC-R-250 — every field of an accepted profile is stored, the time of receipt as the start
     /// when `startSchedule` is absent.
     fn ut_set_charging_profile_stores_every_field() {
         let mut payload = set_profile(7, 2, "TxDefaultProfile", 2, 16.5);
@@ -1242,7 +1293,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-241 — a `TxProfile` is rejected without a running transaction, with another
+    /// OC-R-261 — a `TxProfile` is rejected without a running transaction, with another
     /// transaction ID and for connector 0.
     fn ut_tx_profile_without_fitting_transaction_is_rejected() {
         let with_tx = |connector, tx: i64| {
@@ -1268,7 +1319,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-244 — clearing answers `Accepted` when it removed a profile, else `Unknown`.
+    /// OC-R-264 — clearing answers `Accepted` when it removed a profile, else `Unknown`.
     fn ut_clear_answers_accepted_or_unknown() {
         let h = handler_with(two_connectors());
         assert_eq!(clear(&h, json!({})), "Unknown");
@@ -1278,7 +1329,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-068, OC-R-244 — only the profiles that match every given criterion are removed.
+    /// OC-R-068, OC-R-264 — only the profiles that match every given criterion are removed.
     fn ut_clear_matches_id_target_purpose_and_level() {
         let first = dated(set_profile(1, 1, "TxDefaultProfile", 0, 1.0));
         let second = dated(set_profile(2, 1, "TxDefaultProfile", 1, 2.0));
@@ -1350,7 +1401,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-116 — the first period's limit holds for the whole duration.
+    /// OC-E-129 — the first period's limit holds for the whole duration.
     fn ut_first_period_holds_for_the_whole_duration() {
         let mut payload = set_profile(1, 1, "TxDefaultProfile", 0, 16.0);
         let schedule = &mut payload["csChargingProfiles"]["chargingSchedule"];
@@ -1367,7 +1418,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-117 — a `Recurring` profile runs once.
+    /// OC-E-130 — a `Recurring` profile runs once.
     fn ut_recurring_profile_runs_once() {
         let mut payload = set_profile(1, 1, "TxDefaultProfile", 0, 16.0);
         payload["csChargingProfiles"]["chargingProfileKind"] = json!("Recurring");
@@ -1381,7 +1432,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-120 — a `TxProfile` without a transaction ID belongs to the running transaction.
+    /// OC-E-133 — a `TxProfile` without a transaction ID belongs to the running transaction.
     fn ut_tx_profile_without_transaction_id_uses_the_running_one() {
         let h = handler_with(live_two_connectors());
         install(&h, set_profile(1, 1, "TxProfile", 0, 16.0));
@@ -1391,7 +1442,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-234 — a lower stack level does not replace the limit of a higher one.
+    /// OC-R-254 — a lower stack level does not replace the limit of a higher one.
     fn ut_scenario_higher_stack_level_wins() {
         let h = handler_with(two_connectors());
         install(&h, set_profile(1, 1, "TxDefaultProfile", 1, 16.0));
@@ -1400,7 +1451,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-232, OC-R-234 — when a profile's duration is over, the next level applies.
+    /// OC-R-252, OC-R-254 — when a profile's duration is over, the next level applies.
     fn ut_scenario_ended_profile_hands_over() {
         let mut short = set_profile(1, 1, "TxDefaultProfile", 1, 16.0);
         short["csChargingProfiles"]["chargingSchedule"]["duration"] = json!(60);
@@ -1412,7 +1463,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-232, OC-R-234 — a profile with a later `startSchedule` counts from then on.
+    /// OC-R-252, OC-R-254 — a profile with a later `startSchedule` counts from then on.
     fn ut_scenario_future_profile_waits_for_its_start() {
         let mut later = set_profile(2, 1, "TxDefaultProfile", 1, 16.0);
         later["csChargingProfiles"]["chargingSchedule"]["startSchedule"] =
@@ -1425,7 +1476,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-068, OC-R-244 — clearing by ID removes that profile once.
+    /// OC-R-068, OC-R-264 — clearing by ID removes that profile once.
     fn ut_scenario_clear_one_profile_by_id() {
         let second = dated(set_profile(2, 1, "TxDefaultProfile", 1, 6.0));
         let h = handler_with(two_connectors());
@@ -1437,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-241 — a `TxProfile` without a transaction is rejected and changes no limit.
+    /// OC-R-261 — a `TxProfile` without a transaction is rejected and changes no limit.
     fn ut_scenario_tx_profile_without_transaction() {
         let h = handler_with(two_connectors());
         install(&h, set_profile(1, 1, "TxDefaultProfile", 0, 6.0));
@@ -1495,7 +1546,10 @@ mod tests {
         assert!(h.respond(&action, &mut stops).0.is_ok(), "{name} rejected");
         stops
             .into_iter()
-            .map(|r| {
+            .map(|item| {
+                let AfterAnswer::Stop(r) = item else {
+                    panic!("expected a stop report");
+                };
                 assert_eq!(V1_6::action_name(&r.stop), "StopTransaction");
                 let payload = V1_6::encode_action(&r.stop).expect("stop encodes");
                 (r.connector_id, r.scope, payload)
@@ -1712,7 +1766,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-072, OC-R-243 — a reset keeps the profiles that are not scoped to a transaction.
+    /// OC-R-072, OC-R-263 — a reset keeps the profiles that are not scoped to a transaction.
     fn ut_reset_keeps_other_profiles() {
         let mut s = three_connectors(&[(1, 41)]);
         let default = ChargingProfile {
@@ -1737,5 +1791,183 @@ mod tests {
         let mut expected = ProfileStore::default();
         expected.install(default);
         assert_eq!(h.state.read().profiles, expected);
+    }
+
+    fn trigger(payload: serde_json::Value) -> Action16 {
+        V1_6::decode_call("TriggerMessage", payload).expect("action decodes")
+    }
+
+    /// The answered status and the messages to send after it.
+    fn trigger_answer(h: &CsStateHandler, requested: &str) -> (String, Vec<TriggeredMessage>) {
+        let mut after = Vec::new();
+        let response = h
+            .respond(
+                &trigger(json!({ "requestedMessage": requested })),
+                &mut after,
+            )
+            .0
+            .expect("answered");
+        let response = V1_6::encode_response(&response).expect("response encodes");
+        let messages = after
+            .into_iter()
+            .map(|item| {
+                let AfterAnswer::Trigger(message) = item else {
+                    panic!("expected a triggered message");
+                };
+                message
+            })
+            .collect();
+        (
+            response["status"].as_str().expect("status").to_string(),
+            messages,
+        )
+    }
+
+    #[test]
+    /// OC-R-232, OC-R-237, OC-R-242, OC-E-118 — the four supported messages are `Accepted`, the
+    /// others `NotImplemented`, no target covers every connector, and without one there is nothing
+    /// to report.
+    fn ut_trigger_answers() {
+        use TriggeredMessage::{BootNotification, Heartbeat, MeterValues, StatusNotification};
+
+        let connector = |connector| crate::module::ocpp::config::device::ConnectorRef {
+            evse: None,
+            connector,
+        };
+        let h = handler_with(two_connectors());
+        for (requested, messages) in [
+            ("BootNotification", vec![BootNotification]),
+            ("Heartbeat", vec![Heartbeat]),
+            (
+                "MeterValues",
+                vec![MeterValues(connector(1)), MeterValues(connector(2))],
+            ),
+            (
+                "StatusNotification",
+                vec![
+                    StatusNotification(connector(1)),
+                    StatusNotification(connector(2)),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                trigger_answer(&h, requested),
+                ("Accepted".to_string(), messages),
+                "{requested}"
+            );
+        }
+        for requested in [
+            "DiagnosticsStatusNotification",
+            "FirmwareStatusNotification",
+        ] {
+            assert_eq!(
+                trigger_answer(&h, requested),
+                ("NotImplemented".to_string(), vec![]),
+                "{requested}"
+            );
+        }
+
+        let mut empty = CsState::default();
+        empty.connectors.clear();
+        let h = handler_with(empty);
+        for requested in ["MeterValues", "StatusNotification"] {
+            assert_eq!(
+                trigger_answer(&h, requested),
+                ("Rejected".to_string(), vec![]),
+                "{requested}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    /// OC-E-120 — a follow-up dropped before it runs sends none of the triggered messages.
+    async fn ut_dropped_trigger_follow_up_sends_nothing() {
+        let messages = Arc::new(tokio::sync::RwLock::new(Vec::<OcppMessage>::new()));
+        let handler = CsStateHandler::new(
+            Arc::new(AtomicBool::new(false)),
+            messages.clone(),
+            Arc::new(RwLock::new(two_connectors())),
+            OcppSender::<V1_6>::detached(messages.clone()),
+        );
+        let (answer, follow_up) = handler
+            .handle_call_with_follow_up(trigger(json!({ "requestedMessage": "MeterValues" })))
+            .await;
+        assert!(answer.is_ok());
+        drop(follow_up.expect("a follow-up for the triggered messages"));
+        assert!(
+            messages
+                .read()
+                .await
+                .iter()
+                .all(|m| m.name != "MeterValues")
+        );
+    }
+
+    fn trigger_status(response: &Response16) -> serde_json::Value {
+        V1_6::encode_response(response).expect("response encodes")["status"].clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-230, OC-R-231, OC-R-242, OC-R-245 — a trigger for one connector's status sends that
+    /// status and no other Call.
+    async fn it_trigger_reports_one_connector() {
+        let mut state = two_connectors();
+        state.connector_mut(1).expect("connector exists").status = "Faulted".to_string();
+        let (response, calls) = calls_after(
+            state,
+            trigger(json!({ "requestedMessage": "StatusNotification", "connectorId": 1 })),
+            Fault::None,
+            None,
+            1,
+        )
+        .await;
+        assert_eq!(trigger_status(&response), "Accepted");
+        assert_eq!(names(&calls), ["StatusNotification"]);
+        assert_eq!(calls[0].1["connectorId"], 1);
+        assert_eq!(calls[0].1["status"], "Faulted");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-230, OC-R-232, OC-R-233, OC-R-238, OC-R-239, OC-R-242, OC-R-245 — a trigger naming no
+    /// connector sends one `MeterValues` per connector in list order, without a transaction.
+    async fn it_trigger_sends_meter_values_per_connector() {
+        let (response, calls) = calls_after(
+            two_connectors(),
+            trigger(json!({ "requestedMessage": "MeterValues" })),
+            Fault::None,
+            None,
+            2,
+        )
+        .await;
+        assert_eq!(trigger_status(&response), "Accepted");
+        assert_eq!(names(&calls), ["MeterValues", "MeterValues"]);
+        assert_eq!(calls[0].1["connectorId"], 1);
+        assert_eq!(calls[1].1["connectorId"], 2);
+        for (_, payload) in &calls {
+            let samples = payload["meterValue"][0]["sampledValue"]
+                .as_array()
+                .expect("samples");
+            assert!(!samples.is_empty());
+            assert!(samples.iter().all(|s| s["context"] == "Trigger"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-E-125 — a rejected or unanswered triggered message does not stop the rest.
+    async fn it_failed_triggered_message_does_not_stop_the_rest() {
+        for (fault, timeout_ms) in [
+            (Fault::Reject("MeterValues"), None),
+            (Fault::NoAnswer("MeterValues"), Some(200)),
+        ] {
+            let (_, calls) = calls_after(
+                two_connectors(),
+                trigger(json!({ "requestedMessage": "MeterValues" })),
+                fault,
+                timeout_ms,
+                2,
+            )
+            .await;
+            assert_eq!(names(&calls), ["MeterValues", "MeterValues"]);
+        }
     }
 }

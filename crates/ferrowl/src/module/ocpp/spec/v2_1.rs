@@ -649,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-249 — the `SetChargingProfile` dialog sends its profile ID, 1 by default.
+    /// OC-R-269 — the `SetChargingProfile` dialog sends its profile ID, 1 by default.
     fn ut_set_charging_profile_dialog_sends_the_profile_id() {
         let spec = action_spec("SetChargingProfile").expect("has a dialog");
         let mut dialog =

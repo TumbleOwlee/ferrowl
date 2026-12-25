@@ -23,7 +23,7 @@ use ferrowl_ocpp::cs::{CsActionHandler, FollowUp};
 use ferrowl_ocpp::{CallError, CallErrorCode, Version};
 
 use crate::module::ocpp::client::backend::{
-    Dir, Messages, OcppMessage, OcppSender, StopReport, push_capped, send_stop_reports,
+    AfterAnswer, Dir, Messages, OcppMessage, OcppSender, push_capped, send_after_answer,
 };
 use crate::module::ocpp::client::v2_0_1::state::CsState;
 use crate::module::ocpp::client::v2_common::{inbound_scope, unknown_evse};
@@ -41,7 +41,7 @@ pub trait Inbound: Version {
         state: &Arc<RwLock<CsState>>,
         sender: &OcppSender<Self>,
         action: &Self::Action,
-        stops: &mut Vec<StopReport<Self>>,
+        after: &mut Vec<AfterAnswer<Self>>,
     ) -> (Result<Self::Response, CallError>, String)
     where
         Self: Sized;
@@ -100,7 +100,7 @@ impl<V: Inbound + ClientVersion<Cs = CsState>> CsActionHandler<V> for CsStateHan
         // Reject Calls targeting an EVSE this station does not have. `with_state` drops the read
         // guard before `respond()` runs (which takes its own write lock) — holding both deadlocks.
         let unknown = self.with_state(|s| unknown_evse(&request, s));
-        let mut stops = Vec::new();
+        let mut after = Vec::new();
         let (result, context) = match unknown {
             Some(e) => (
                 Err(CallError::new(
@@ -109,7 +109,7 @@ impl<V: Inbound + ClientVersion<Cs = CsState>> CsActionHandler<V> for CsStateHan
                 )),
                 format!("unknown evse {e}"),
             ),
-            None => V::respond(&self.state, &self.sender, &action, &mut stops),
+            None => V::respond(&self.state, &self.sender, &action, &mut after),
         };
         let reply_payload = match &result {
             Ok(resp) => encode_response_or_log::<V>(resp),
@@ -118,11 +118,11 @@ impl<V: Inbound + ClientVersion<Cs = CsState>> CsActionHandler<V> for CsStateHan
         let ok = result.is_ok();
         let scope = inbound_scope(&request);
         let messages = self.messages.clone();
-        let follow_up = (!stops.is_empty()).then(|| {
-            Box::pin(send_stop_reports(
+        let follow_up = (!after.is_empty()).then(|| {
+            Box::pin(send_after_answer(
                 self.sender.clone(),
                 self.state.clone(),
-                stops,
+                after,
             )) as FollowUp
         });
         async move {
@@ -174,6 +174,7 @@ mod tests {
     use crate::module::ocpp::client::charging::{
         Assignment, ChargingProfile, ConnectorLimits, Limit, ProfileStore,
     };
+    use crate::module::ocpp::client::trigger::TriggeredMessage;
     use crate::module::ocpp::client::v2_0_1::state::{ChargingState, CsState};
     use crate::module::ocpp::client::v2_common::{rollback_tx, start_event};
     use crate::module::ocpp::client::view::ClientVersion;
@@ -882,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-234 — each limit of a connector comes from the profile of its purpose.
+    /// OC-R-254 — each limit of a connector comes from the profile of its purpose.
     fn ut_set_charging_profile_applies_by_purpose() {
         fn check<V: Inbound>() {
             let h = handler_with::<V>(live_two_evses());
@@ -981,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-236 — a profile for an EVSE applies to each of its connectors and to no other EVSE.
+    /// OC-R-256 — a profile for an EVSE applies to each of its connectors and to no other EVSE.
     fn ut_profile_for_evse_applies_to_all_its_connectors() {
         fn check<V: Inbound>() {
             let mut s = two_evses();
@@ -1004,7 +1005,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-123 — `PriorityCharging` and `LocalGeneration` are stored but shown in no limit.
+    /// OC-E-136 — `PriorityCharging` and `LocalGeneration` are stored but shown in no limit.
     fn ut_v21_other_purposes_are_stored_but_not_shown() {
         for purpose in ["PriorityCharging", "LocalGeneration"] {
             let h = handler_with::<V2_1>(two_evses());
@@ -1015,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-127 — a `TxProfile` for a start the CSMS has not confirmed is accepted and goes when
+    /// OC-E-140 — a `TxProfile` for a start the CSMS has not confirmed is accepted and goes when
     /// the start fails.
     fn ut_tx_profile_before_confirmed_start() {
         fn check<V: Inbound>() {
@@ -1036,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-235 — a maximum profile for EVSE 0 shows on every connector.
+    /// OC-R-255 — a maximum profile for EVSE 0 shows on every connector.
     fn ut_scenario_profile_for_the_whole_station() {
         fn check<V: Inbound>() {
             let h = handler_with::<V>(two_evses());
@@ -1049,7 +1050,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-072, OC-R-238, OC-R-239 — the effective limit is the `TxProfile` one during the
+    /// OC-R-072, OC-R-258, OC-R-259 — the effective limit is the `TxProfile` one during the
     /// transaction and the default one after it.
     fn ut_scenario_effective_limit_follows_the_transaction() {
         fn check<V: Inbound>() {
@@ -1074,7 +1075,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-230 — every field of an accepted profile is stored, the time of receipt as the start
+    /// OC-R-250 — every field of an accepted profile is stored, the time of receipt as the start
     /// when `startSchedule` is absent.
     fn ut_set_charging_profile_stores_every_field() {
         fn check<V: Inbound>() {
@@ -1125,7 +1126,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-241 — a `TxProfile` is rejected without a running transaction, with another
+    /// OC-R-261 — a `TxProfile` is rejected without a running transaction, with another
     /// transaction ID and for EVSE 0.
     fn ut_tx_profile_without_fitting_transaction_is_rejected() {
         fn check<V: Inbound>() {
@@ -1152,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-244 — clearing answers `Accepted` when it removed a profile, else `Unknown`.
+    /// OC-R-264 — clearing answers `Accepted` when it removed a profile, else `Unknown`.
     fn ut_clear_answers_accepted_or_unknown() {
         fn check<V: Inbound>() {
             let h = handler_with::<V>(two_evses());
@@ -1166,7 +1167,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-068, OC-R-244 — only the profiles that match every given criterion are removed.
+    /// OC-R-068, OC-R-264 — only the profiles that match every given criterion are removed.
     fn ut_clear_matches_id_target_purpose_and_level() {
         fn check<V: Inbound>() {
             let all = [
@@ -1208,7 +1209,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-121 — clearing EVSE 0 keeps the profiles of single EVSEs.
+    /// OC-E-134 — clearing EVSE 0 keeps the profiles of single EVSEs.
     fn ut_clear_for_evse_zero_keeps_specific_profiles() {
         fn check<V: Inbound>() {
             let specific = dated(set_profile(2, 1, "TxDefaultProfile", 0, 16.0));
@@ -1256,7 +1257,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-E-120 — a `TxProfile` without a transaction ID belongs to the transaction of the first
+    /// OC-E-133 — a `TxProfile` without a transaction ID belongs to the transaction of the first
     /// connector of the EVSE that has one.
     fn ut_tx_profile_without_transaction_id_uses_the_running_one() {
         fn check<V: Inbound>() {
@@ -1728,7 +1729,10 @@ mod tests {
         );
         stops
             .into_iter()
-            .map(|r| {
+            .map(|item| {
+                let AfterAnswer::Stop(r) = item else {
+                    panic!("expected a stop report");
+                };
                 assert_eq!(V::action_name(&r.stop), "TransactionEvent");
                 let payload = V::encode_action(&r.stop).expect("stop encodes");
                 (r.connector_id, r.scope, payload)
@@ -2064,7 +2068,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-072, OC-R-243 — a reset keeps the profiles that are not scoped to a transaction.
+    /// OC-R-072, OC-R-263 — a reset keeps the profiles that are not scoped to a transaction.
     fn ut_reset_keeps_other_profiles() {
         let mut s = two_evses();
         s.connectors[0].transaction_id = Some("tx".into());
@@ -2101,5 +2105,382 @@ mod tests {
         let mut expected = ProfileStore::default();
         expected.install(default);
         assert_eq!(h.state.read().profiles, expected);
+    }
+
+    /// The answered status and the messages to send after it.
+    fn trigger_answer<V: Inbound>(
+        state: CsState,
+        payload: serde_json::Value,
+    ) -> (String, Vec<TriggeredMessage>) {
+        let h = handler_with::<V>(state);
+        let action = V::decode_call("TriggerMessage", payload).expect("action decodes");
+        let mut after = Vec::new();
+        let response = V::respond(&h.state, &h.sender, &action, &mut after)
+            .0
+            .expect("answered");
+        let response = V::encode_response(&response).expect("response encodes");
+        let messages = after
+            .into_iter()
+            .map(|item| {
+                let AfterAnswer::Trigger(message) = item else {
+                    panic!("expected a triggered message");
+                };
+                message
+            })
+            .collect();
+        (
+            response["status"].as_str().expect("status").to_string(),
+            messages,
+        )
+    }
+
+    /// `three_evses` with the transactions of `live` accepted by the CSMS.
+    fn three_confirmed(live: &[i64]) -> CsState {
+        let mut s = three_evses(live);
+        for c in &mut s.connectors {
+            c.tx_confirmed = c.transaction_id.is_some();
+        }
+        s
+    }
+
+    fn requested(message: &str) -> serde_json::Value {
+        json!({ "requestedMessage": message })
+    }
+
+    #[test]
+    /// OC-R-236, OC-R-237, OC-R-242, OC-R-243, OC-E-118, OC-E-119, OC-E-124 — which triggers a 2.x
+    /// station accepts, rejects and does not implement.
+    fn ut_trigger_answers() {
+        fn check<V: Inbound>(unsupported: &[&str]) {
+            for message in [
+                "BootNotification",
+                "Heartbeat",
+                "MeterValues",
+                "StatusNotification",
+                "TransactionEvent",
+            ] {
+                let (status, _) = trigger_answer::<V>(three_confirmed(&[1]), requested(message));
+                assert_eq!(status, "Accepted", "{message}");
+            }
+
+            let rejected = ("Rejected".to_string(), Vec::new());
+            for live in [&[][..], &[1][..]] {
+                // `three_evses` leaves a transaction unconfirmed.
+                assert_eq!(
+                    trigger_answer::<V>(three_evses(live), requested("TransactionEvent")),
+                    rejected,
+                    "{live:?}"
+                );
+            }
+            for message in ["MeterValues", "StatusNotification", "TransactionEvent"] {
+                let payload = json!({
+                    "requestedMessage": message, "evse": { "id": 1, "connectorId": 9 }
+                });
+                assert_eq!(
+                    trigger_answer::<V>(three_confirmed(&[1]), payload),
+                    rejected,
+                    "{message}"
+                );
+            }
+            for message in ["MeterValues", "StatusNotification"] {
+                let mut empty = CsState::default();
+                empty.connectors.clear();
+                assert_eq!(
+                    trigger_answer::<V>(empty, requested(message)),
+                    rejected,
+                    "{message}"
+                );
+            }
+            for message in unsupported {
+                assert_eq!(
+                    trigger_answer::<V>(three_evses(&[]), requested(message)),
+                    ("NotImplemented".to_string(), Vec::new()),
+                    "{message}"
+                );
+            }
+        }
+        check::<V2_0_1>(&["FirmwareStatusNotification"]);
+        check::<V2_1>(&["FirmwareStatusNotification", "CustomTrigger"]);
+    }
+
+    #[tokio::test]
+    /// OC-R-063, OC-E-119 — a trigger naming an unknown EVSE is a CallError and nothing follows.
+    async fn ut_trigger_for_an_unknown_evse() {
+        async fn check<V: Inbound + ClientVersion<Cs = CsState>>() {
+            let h = handler_with::<V>(three_evses(&[]));
+            let action = V::decode_call(
+                "TriggerMessage",
+                json!({ "requestedMessage": "MeterValues", "evse": { "id": 9 } }),
+            )
+            .expect("action decodes");
+            let (answer, follow_up) = h.handle_call_with_follow_up(action).await;
+            assert_eq!(
+                answer.err().map(|e| e.code),
+                Some(CallErrorCode::PropertyConstraintViolation)
+            );
+            assert!(follow_up.is_none());
+        }
+        check::<V2_0_1>().await;
+        check::<V2_1>().await;
+    }
+
+    #[tokio::test]
+    /// OC-E-122 — the event of a transaction that ended after the answer is skipped.
+    async fn ut_event_of_an_ended_transaction_is_skipped() {
+        async fn check<V: Inbound + ClientVersion<Cs = CsState>>() {
+            let state = Arc::new(RwLock::new(three_confirmed(&[1])));
+            let h = handler_with_state::<V>(state.clone());
+            let action = V::decode_call("TriggerMessage", requested("TransactionEvent"))
+                .expect("action decodes");
+            let (answer, follow_up) = h.handle_call_with_follow_up(action).await;
+            assert!(answer.is_ok());
+            let follow_up = follow_up.expect("a follow-up for the transaction");
+            {
+                let mut s = state.write();
+                let CsState {
+                    connectors,
+                    profiles,
+                    ..
+                } = &mut *s;
+                let c = &mut connectors[0];
+                c.end_tx(profiles);
+                c.start_tx(profiles);
+                c.tx_confirmed = true;
+            }
+            follow_up.await;
+            assert!(
+                h.messages
+                    .read()
+                    .await
+                    .iter()
+                    .all(|m| m.name != "TransactionEvent")
+            );
+        }
+        check::<V2_0_1>().await;
+        check::<V2_1>().await;
+    }
+
+    /// Sends a `TriggerMessage` over a real connection, returning the answered status and the
+    /// Calls that follow.
+    async fn triggered<V: Inbound + ClientVersion<Cs = CsState>>(
+        version: crate::module::ocpp::config::session::OcppVersion,
+        state: CsState,
+        payload: serde_json::Value,
+        expected: usize,
+    ) -> (String, Vec<(String, serde_json::Value)>)
+    where
+        V::Action: Clone,
+    {
+        let (response, calls) =
+            calls_after::<V>(version, state, "TriggerMessage", payload, expected).await;
+        (
+            response["status"].as_str().expect("status").to_string(),
+            calls,
+        )
+    }
+
+    /// One 2.x EVSE with the connectors 1 and 2.
+    fn one_evse_two_connectors() -> CsState {
+        let mut s = CsState::default();
+        s.connectors.clear();
+        s.add_connector(1, 1);
+        s.add_connector(1, 2);
+        s
+    }
+
+    fn assert_triggered_samples(meter_value: &serde_json::Value) {
+        let samples = meter_value[0]["sampledValue"].as_array().expect("samples");
+        assert!(!samples.is_empty());
+        assert!(
+            samples.iter().all(|s| s["context"] == "Trigger"),
+            "{samples:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-230, OC-R-231, OC-R-242, OC-R-245 — a trigger for one connector's status sends that
+    /// status and no other Call.
+    async fn it_trigger_reports_one_connector() {
+        async fn check<V: Inbound + ClientVersion<Cs = CsState>>(
+            version: crate::module::ocpp::config::session::OcppVersion,
+        ) where
+            V::Action: Clone,
+        {
+            let mut state = one_evse_two_connectors();
+            state.connectors[1].status = "Faulted".to_string();
+            let (status, calls) = triggered::<V>(
+                version,
+                state,
+                json!({
+                    "requestedMessage": "StatusNotification",
+                    "evse": { "id": 1, "connectorId": 2 }
+                }),
+                1,
+            )
+            .await;
+            assert_eq!(status, "Accepted");
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert_eq!(calls[0].0, "StatusNotification");
+            assert_eq!(calls[0].1["evseId"], 1);
+            assert_eq!(calls[0].1["connectorId"], 2);
+            assert_eq!(calls[0].1["connectorStatus"], "Faulted");
+        }
+        use crate::module::ocpp::config::session::OcppVersion;
+        check::<V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<V2_1>(OcppVersion::V2_1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-230, OC-R-232, OC-R-233, OC-R-238, OC-R-239, OC-R-242, OC-R-245 — a trigger naming no
+    /// EVSE sends one `MeterValues` per connector in list order, without a transaction.
+    async fn it_trigger_sends_meter_values_per_connector() {
+        async fn check<V: Inbound + ClientVersion<Cs = CsState>>(
+            version: crate::module::ocpp::config::session::OcppVersion,
+        ) where
+            V::Action: Clone,
+        {
+            let (status, calls) =
+                triggered::<V>(version, two_evses(), requested("MeterValues"), 2).await;
+            assert_eq!(status, "Accepted");
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            for (call, evse) in calls.iter().zip([1, 2]) {
+                assert_eq!(call.0, "MeterValues");
+                assert_eq!(call.1["evseId"], evse);
+                assert_triggered_samples(&call.1["meterValue"]);
+            }
+        }
+        use crate::module::ocpp::config::session::OcppVersion;
+        check::<V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<V2_1>(OcppVersion::V2_1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-232, OC-R-234, OC-R-235, OC-R-239, OC-R-240, OC-R-243, OC-R-244, OC-E-102 — the
+    /// triggered event reports the transaction from the connector that holds it.
+    async fn it_trigger_reports_the_transaction() {
+        async fn check<V: Inbound + ClientVersion<Cs = CsState>>(
+            version: crate::module::ocpp::config::session::OcppVersion,
+        ) where
+            V::Action: Clone,
+        {
+            for payload in [
+                json!({ "requestedMessage": "TransactionEvent", "evse": { "id": 1 } }),
+                requested("TransactionEvent"),
+            ] {
+                let mut state = one_evse_two_connectors();
+                state.connectors[0].total_energy = 7.0;
+                let c = &mut state.connectors[1];
+                c.transaction_id = Some("tx-2".to_string());
+                c.tx_confirmed = true;
+                c.charging_state = ChargingState::Charging;
+                c.seq_no = 3;
+                c.total_energy = 42.0;
+                let energy = c.meter_wh();
+
+                let (status, calls) = triggered::<V>(version.clone(), state, payload, 1).await;
+
+                assert_eq!(status, "Accepted");
+                assert_eq!(calls.len(), 1, "{calls:?}");
+                assert_eq!(calls[0].0, "TransactionEvent");
+                let event = &calls[0].1;
+                assert_eq!(event["eventType"], "Updated");
+                assert_eq!(event["transactionInfo"]["transactionId"], "tx-2");
+                assert_eq!(event["seqNo"], 3);
+                assert_eq!(event["triggerReason"], "Trigger");
+                assert_eq!(event["transactionInfo"]["chargingState"], "Charging");
+                assert_triggered_samples(&event["meterValue"]);
+                let register = event["meterValue"][0]["sampledValue"]
+                    .as_array()
+                    .expect("samples")
+                    .iter()
+                    .find(|s| s["measurand"] == "Energy.Active.Import.Register")
+                    .expect("energy register");
+                assert_eq!(register["value"].as_f64(), Some(energy as f64));
+            }
+        }
+        use crate::module::ocpp::config::session::OcppVersion;
+        check::<V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<V2_1>(OcppVersion::V2_1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-232, OC-R-234, OC-R-238, OC-R-243 — a trigger naming no EVSE sends one event per live
+    /// transaction, in list order.
+    async fn it_trigger_reports_every_transaction() {
+        async fn check<V: Inbound + ClientVersion<Cs = CsState>>(
+            version: crate::module::ocpp::config::session::OcppVersion,
+        ) where
+            V::Action: Clone,
+        {
+            let (status, calls) = triggered::<V>(
+                version,
+                three_confirmed(&[1, 2]),
+                requested("TransactionEvent"),
+                2,
+            )
+            .await;
+            assert_eq!(status, "Accepted");
+            let events: Vec<_> = calls
+                .iter()
+                .map(|(name, p)| {
+                    (
+                        name.as_str(),
+                        p["eventType"].as_str(),
+                        p["transactionInfo"]["transactionId"].as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                events,
+                [
+                    ("TransactionEvent", Some("Updated"), Some("tx-1")),
+                    ("TransactionEvent", Some("Updated"), Some("tx-2")),
+                ]
+            );
+        }
+        use crate::module::ocpp::config::session::OcppVersion;
+        check::<V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<V2_1>(OcppVersion::V2_1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-236 — without a transaction the trigger is rejected and no Call follows.
+    async fn it_trigger_without_a_transaction_sends_nothing() {
+        async fn check<V: Inbound + ClientVersion<Cs = CsState>>(
+            version: crate::module::ocpp::config::session::OcppVersion,
+        ) where
+            V::Action: Clone,
+        {
+            let (status, calls) =
+                triggered::<V>(version, three_evses(&[]), requested("TransactionEvent"), 0).await;
+            assert_eq!(status, "Rejected");
+            assert!(calls.is_empty(), "{calls:?}");
+        }
+        use crate::module::ocpp::config::session::OcppVersion;
+        check::<V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<V2_1>(OcppVersion::V2_1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// OC-R-237 — an unsupported message is `NotImplemented` and no Call follows.
+    async fn it_unsupported_trigger_sends_nothing() {
+        async fn check<V: Inbound + ClientVersion<Cs = CsState>>(
+            version: crate::module::ocpp::config::session::OcppVersion,
+        ) where
+            V::Action: Clone,
+        {
+            let (status, calls) = triggered::<V>(
+                version,
+                three_evses(&[]),
+                requested("FirmwareStatusNotification"),
+                0,
+            )
+            .await;
+            assert_eq!(status, "NotImplemented");
+            assert!(calls.is_empty(), "{calls:?}");
+        }
+        use crate::module::ocpp::config::session::OcppVersion;
+        check::<V2_0_1>(OcppVersion::V2_0_1).await;
+        check::<V2_1>(OcppVersion::V2_1).await;
     }
 }

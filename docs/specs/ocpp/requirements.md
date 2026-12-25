@@ -356,19 +356,19 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-058** — Each connector carries its own metering, status, transaction, per-purpose charging limits, RFID tag, reservation.
 
-**OC-R-234** — The limit field of a purpose shows, on each connector, the limit of the valid profile (OC-R-232, OC-R-233) with the highest stack level among the profiles of that purpose that apply to the connector, and is empty when there is none. The fields and their purposes are listed in the data contract under `### Connector level`.
+**OC-R-254** — The limit field of a purpose shows, on each connector, the limit of the valid profile (OC-R-252, OC-R-253) with the highest stack level among the profiles of that purpose that apply to the connector, and is empty when there is none. The fields and their purposes are listed in the data contract under `### Connector level`.
 
-**OC-R-237** — Of two valid profiles with the same purpose and stack level, the one installed for the connector or its EVSE wins over the one installed for connector or EVSE 0 (OC-R-234, OC-R-235).
+**OC-R-257** — Of two valid profiles with the same purpose and stack level, the one installed for the connector or its EVSE wins over the one installed for connector or EVSE 0 (OC-R-254, OC-R-255).
 
-**OC-R-238** — Each connector of the client view has a read-only field `Effective Charge Limit` that shows the lowest of the connector's limits (OC-R-234) with its unit, with or without a running transaction, and is empty when there is none.
+**OC-R-258** — Each connector of the client view has a read-only field `Effective Charge Limit` that shows the lowest of the connector's limits (OC-R-254) with its unit, with or without a running transaction, and is empty when there is none.
 
-**OC-R-239** — While a connector has a valid `TxProfile`, its default limit does not count for `Effective Charge Limit` (OC-R-238).
+**OC-R-259** — While a connector has a valid `TxProfile`, its default limit does not count for `Effective Charge Limit` (OC-R-258).
 
-**OC-R-240** — `Effective Charge Limit` (OC-R-238) compares a limit in A with a limit in W through the conversion in OC-R-247, and shows the lowest one in its own unit.
+**OC-R-260** — `Effective Charge Limit` (OC-R-258) compares a limit in A with a limit in W through the conversion in OC-R-267, and shows the lowest one in its own unit.
 
-**OC-R-247** — A limit in W equals the limit in A times the connector's `Voltage`, read as the voltage of one phase, times the number of phases in its `Used Phases`.
+**OC-R-267** — A limit in W equals the limit in A times the connector's `Voltage`, read as the voltage of one phase, times the number of phases in its `Used Phases`.
 
-**OC-R-242** — The limit fields `Charge Limit`, `Default Charge Limit`, `Max Charge Limit` and, in 2.x only, `External Charge Limit` of the client view are read-only for the operator and for Lua scripts, which access them through `Get` and `Set` of the `C_OCPP` API (SC-R-085).
+**OC-R-262** — The limit fields `Charge Limit`, `Default Charge Limit`, `Max Charge Limit` and, in 2.x only, `External Charge Limit` of the client view are read-only for the operator and for Lua scripts, which access them through `Get` and `Set` of the `C_OCPP` API (SC-R-085).
 
 **OC-R-059** — A defined subset of CS-originated actions is *state-driven*: request built entirely from observed state, sent without a dialog. All others send through a dialog.
 
@@ -416,29 +416,61 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-067** — An inbound charging-profile installation is rejected when its stack level exceeds the configured maximum stack level. Absent that configuration key, no ceiling.
 
-**OC-R-068** — Clearing charging profiles removes exactly the stored profiles (OC-R-230) that match every criterion the request gives: ID, target, purpose and stack level.
+**OC-R-068** — Clearing charging profiles removes exactly the stored profiles (OC-R-250) that match every criterion the request gives: ID, target, purpose and stack level.
 
-**OC-R-230** — The CS stores each accepted charging profile that carries a limit with its ID, purpose, stack level, target, start (`startSchedule`, or the time of receipt when that is absent), schedule duration, validity period, limit and rate unit.
+**OC-R-250** — The CS stores each accepted charging profile that carries a limit with its ID, purpose, stack level, target, start (`startSchedule`, or the time of receipt when that is absent), schedule duration, validity period, limit and rate unit.
 
-**OC-R-231** — An accepted charging profile that carries a limit replaces every stored profile (OC-R-230) that has the same ID, or the same purpose, stack level and target.
+**OC-R-251** — An accepted charging profile that carries a limit replaces every stored profile (OC-R-250) that has the same ID, or the same purpose, stack level and target.
 
-**OC-R-232** — A stored charging profile (OC-R-230) is valid from its start until its duration ends, or without an end when it has no duration.
+**OC-R-252** — A stored charging profile (OC-R-250) is valid from its start until its duration ends, or without an end when it has no duration.
 
-**OC-R-233** — A stored charging profile is not valid before its `validFrom` or from its `validTo` on, where given, even if OC-R-232 makes it valid.
+**OC-R-253** — A stored charging profile is not valid before its `validFrom` or from its `validTo` on, where given, even if OC-R-252 makes it valid.
 
-**OC-R-235** — A charging profile installed for connector or EVSE 0 applies to every connector.
+**OC-R-255** — A charging profile installed for connector or EVSE 0 applies to every connector.
 
-**OC-R-236** — A charging profile installed for a 2.x EVSE other than 0 applies to every connector of that EVSE.
+**OC-R-256** — A charging profile installed for a 2.x EVSE other than 0 applies to every connector of that EVSE.
 
-**OC-R-241** — The CS answers `Rejected` to a `TxProfile` whose target has no running transaction, whose transaction ID differs from the running one, or whose target is connector or EVSE 0.
+**OC-R-261** — The CS answers `Rejected` to a `TxProfile` whose target has no running transaction, whose transaction ID differs from the running one, or whose target is connector or EVSE 0.
 
-**OC-R-244** — The CS answers `ClearChargingProfile` with `Accepted` when it removed at least one profile (OC-R-068), and with `Unknown` when no stored profile matched.
+**OC-R-264** — The CS answers `ClearChargingProfile` with `Accepted` when it removed at least one profile (OC-R-068), and with `Unknown` when no stored profile matched.
 
-**OC-R-243** — The CS keeps its stored charging profiles (OC-R-230) when the connection is lost, on a reset (OC-R-071) apart from the profiles OC-R-072 removes, and when the module is reconfigured in place (OC-R-085).
+**OC-R-263** — The CS keeps its stored charging profiles (OC-R-250) when the connection is lost, on a reset (OC-R-071) apart from the profiles OC-R-072 removes, and when the module is reconfigured in place (OC-R-085).
 
-**OC-R-248** — The CS discards its stored charging profiles (OC-R-230) when the module is stopped, restarted (OC-R-084) or closed.
+**OC-R-268** — The CS discards its stored charging profiles (OC-R-250) when the module is stopped, restarted (OC-R-084) or closed.
 
 **OC-R-069** — A reservation is recorded at the level the request targets (charge point or connector) and cleared by a cancellation carrying the same reservation id, at whichever level holds it.
+
+**OC-R-242** — A `TriggerMessage` for `BootNotification`, `Heartbeat`, `MeterValues` or `StatusNotification` is answered `Accepted`.
+
+**OC-R-230** — After answering a `TriggerMessage` for `BootNotification`, `Heartbeat`, `MeterValues` or `StatusNotification` with `Accepted` (OC-R-242), the CS transmits the requested message.
+
+**OC-R-231** — A `TriggerMessage` for `MeterValues`, `StatusNotification` or `TransactionEvent` that names a connector covers only that connector.
+
+**OC-R-244** — A 2.x `TriggerMessage` for `MeterValues`, `StatusNotification` or `TransactionEvent` that names an EVSE but no connector covers every connector of that EVSE.
+
+**OC-R-232** — A `TriggerMessage` for `MeterValues`, `StatusNotification` or `TransactionEvent` that names no connector or EVSE covers every connector.
+
+**OC-R-245** — The CS transmits one `MeterValues` or `StatusNotification` per connector that the `TriggerMessage` covers.
+
+**OC-R-238** — The CS transmits the messages of one `TriggerMessage` one at a time, in the order the client view lists the connectors.
+
+**OC-R-233** — The CS transmits triggered `MeterValues` (OC-R-230) whether or not the connector has a live transaction, unlike the automatic ones (OC-R-061).
+
+**OC-R-239** — Every meter sample the CS transmits because of a `TriggerMessage` carries the reading context `Trigger`.
+
+**OC-R-241** — A 2.x `BootNotification` sent under OC-R-230 carries the reason `Triggered`.
+
+**OC-R-243** — A 2.x `TriggerMessage` for `TransactionEvent` that covers a live transaction is answered `Accepted`.
+
+**OC-R-234** — After answering a 2.x `TriggerMessage` for `TransactionEvent` with `Accepted` (OC-R-243), the CS transmits one `TransactionEvent` with `eventType=Updated` per live transaction covered.
+
+**OC-R-235** — A `TransactionEvent` sent under OC-R-234 carries the trigger reason `Trigger`.
+
+**OC-R-240** — A `TransactionEvent` sent under OC-R-234 carries the current meter samples of the connector that holds the transaction.
+
+**OC-R-236** — A 2.x `TriggerMessage` for `TransactionEvent` that covers no live transaction is answered `Rejected`.
+
+**OC-R-237** — A `TriggerMessage` for any message not named in OC-R-230 or OC-R-234 is answered `NotImplemented`.
 
 ### Transactions
 
@@ -502,9 +534,9 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-078** — Every inbound Call and its reply, and every outbound Call and its reply, is recorded for display and logging, tagged with its charge-point/connector scope.
 
-**OC-R-245** — When a station answers a `SetChargingProfile` with `Accepted`, the CSMS shows the limit it sent in the limit field of the profile's purpose, or in `ChargeLimit` when the purpose has no field of its own, on the connector or EVSE entry the request was sent for.
+**OC-R-265** — When a station answers a `SetChargingProfile` with `Accepted`, the CSMS shows the limit it sent in the limit field of the profile's purpose, or in `ChargeLimit` when the purpose has no field of its own, on the connector or EVSE entry the request was sent for.
 
-**OC-R-246** — When an observed transaction ends, the CSMS empties that entry's `ChargeLimit` (OC-R-245) and keeps its other limit fields.
+**OC-R-266** — When an observed transaction ends, the CSMS empties that entry's `ChargeLimit` (OC-R-265) and keeps its other limit fields.
 
 ---
 
@@ -530,7 +562,7 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-227** — A client device config carries the switch `auto_boot` for the automatic boot, on when the key is missing.
 
-**OC-R-219** — With the automatic boot off (OC-R-227), the CS sends no `BootNotification` by itself.
+**OC-R-219** — With the automatic boot off (OC-R-227), the CS sends no `BootNotification` by itself, except one that a `TriggerMessage` requests (OC-R-230).
 
 ### Start, stop and restart
 
@@ -584,6 +616,6 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-093** — An action whose required fields are a nested shape drivable by a few flat fields may have a typed dialog with a custom assembler folding those fields into the full nested request.
 
-**OC-R-249** — The `SetChargingProfile` send dialog has an editable field for the charging profile's ID that starts at 1, in 1.6, 2.0.1 and 2.1.
+**OC-R-269** — The `SetChargingProfile` send dialog has an editable field for the charging profile's ID that starts at 1, in 1.6, 2.0.1 and 2.1.
 
 **OC-R-094** — A dialog-assembled payload is validated by decoding against the version's request type before sending; a payload failing to decode is reported and not sent.

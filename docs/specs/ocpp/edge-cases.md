@@ -116,7 +116,7 @@
 | **OC-E-066** | Inbound Call targets id `0`, or names none | always valid — the charge point itself |
 | **OC-E-067** | Inbound Call the CS simulator does not model | **default-accepted** with the `Default`-derived response |
 | **OC-E-068** | Charging profile stack level exceeds the configured maximum | rejected, nothing applied. Absent that key, no ceiling |
-| **OC-E-069** | Charging profile with no limit in its schedule | accepted; no limit applied, and every stored profile stays, even one with the same ID (OC-R-231) |
+| **OC-E-069** | Charging profile with no limit in its schedule | accepted; no limit applied, and every stored profile stays, even one with the same ID (OC-R-251) |
 | **OC-E-070** | Clear-charging-profile with an unrecognized purpose | clears nothing, answered with CallError `FormationViolation` (OC-R-027) |
 | **OC-E-071** | Clear-charging-profile with no criterion at all | removes every stored profile (OC-R-068) |
 | **OC-E-072** | Cancel-reservation whose id matches nothing | succeeds; nothing cleared |
@@ -132,33 +132,43 @@
 | **OC-E-099** | `C_OCPP` `Set` of `Charging State` with a value other than the five OCPP names | raises the Lua error `cannot set connector field 'Charging State'`, as a value of the wrong type does. The charging state stays unchanged (OC-R-198) |
 | **OC-E-100** | 2.x client with no connector opens the `TransactionEvent` send dialog | the template keeps its fixed `chargingState` `Charging`, because no connector state exists to prefill it from (OC-R-207) |
 | **OC-E-101** | `C_OCPP` raw `TransactionEvent` with a `transactionInfo` override | the override is a scalar (SC-R-042) and replaces the prefilled object, so the send fails as an invalid payload (OC-R-209) |
-| **OC-E-102** | 2.x EVSE with several connectors | the operator's charging state edit, the send dialog prefill and every client-built `TransactionEvent` for any of its connectors use the charging state of the EVSE's first connector, as the status edit and the transaction shortcuts do. The `Ended` event after a remote stop or reset, and its `StatusNotification`, use the connector that held the transaction (OC-R-210, OC-R-211, OC-R-215). A `C_OCPP` `Connector(id):Set` still writes connector `id` (OC-R-198, OC-R-207, OC-R-209) |
+| **OC-E-102** | 2.x EVSE with several connectors | the operator's charging state edit, the send dialog prefill and every client-built `TransactionEvent` for any of its connectors use the charging state of the EVSE's first connector, as the status edit and the transaction shortcuts do. The `Ended` event after a remote stop or reset, and its `StatusNotification`, use the connector that held the transaction (OC-R-210, OC-R-211, OC-R-215). A triggered `Updated` event uses the connector that holds the transaction (OC-R-234). A `C_OCPP` `Connector(id):Set` still writes connector `id` (OC-R-198, OC-R-207, OC-R-209) |
 | **OC-E-103** | 2.x `Reset` with type `OnIdle`, or `ImmediateAndResume` in 2.1, during a live transaction | the transaction ends at once and is reported as for type `Immediate`. The client neither waits for the transaction to end nor resumes it, which deviates from OCPP (OC-R-071, OC-R-213). |
 | **OC-E-104** | Reset of a connector without a live transaction | the connector returns to available and sends neither a stop message nor a `StatusNotification`, so the CSMS keeps the last reported status (OC-R-071, OC-R-211, OC-R-215). |
 | **OC-E-105** | Connection drops after a remote stop or reset but before the stop message is sent | the transaction stays cleared, and the message is neither queued nor resent (OC-R-210, OC-R-211). |
 | **OC-E-106** | CSMS rejects a transmitted transaction-stop message or never answers it | the `StatusNotification` still follows, with the connector's current status (OC-R-215). |
 | **OC-E-107** | Connector removed after a remote stop or reset ended its transaction, before its `StatusNotification` is sent | the stop message is still sent, the `StatusNotification` is skipped (OC-R-215). |
 | **OC-E-108** | An automatic `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | the CS sends the next one 30 s after the failure (OC-R-222) |
-| **OC-E-109** | An operator's or a script's `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | it does not move the time of the next automatic one (OC-R-222) |
+| **OC-E-109** | An operator's, a script's or a triggered (OC-R-230) `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | it does not move the time of the next automatic one (OC-R-222). |
 | **OC-E-110** | `BootNotification` ends in a CallError or the reply timeout (OC-R-020) | the registration status stays unchanged (OC-R-225) |
 | **OC-E-111** | `C_OCPP` `Set` of `Registration Status` | raises the error for a field that is not settable, and the status stays unchanged (OC-R-226) |
 | **OC-E-112** | A client is created in the setup dialog from an existing device config file | it takes `auto_boot` from the file, and the `Auto Boot` toggle has no effect (OC-R-228) |
 | **OC-E-113** | 2.x EVSE with several connectors, `BootNotification` answered `Accepted` | each connector gets its own `StatusNotification` with its own connector id and status (OC-R-224) |
 | **OC-E-114** | `StatusNotification` or `MeterValues` sent through `C_OCPP` `Connector(id)` on a 2.x EVSE with several connectors | reports the connector with that connector id, not the EVSE's first connector |
 | **OC-E-115** | While the client is connected, a remote stop, a reset, an operator or a script ends a transaction while the registration status (OC-R-225) is not `Accepted` | the stop message and its `StatusNotification` are transmitted, because only automatic Heartbeat and MeterValues are held back (OC-R-210, OC-R-211, OC-R-215, OC-R-220) |
-| **OC-E-116** | Charging profile with several schedule periods | accepted; the first period's limit holds for the whole duration (OC-R-232) |
-| **OC-E-117** | Charging profile of the kind `Recurring` | accepted; it runs once and does not repeat (OC-R-232) |
-| **OC-E-118** | Charging profile that has already ended on arrival | accepted and stored; it is never valid (OC-R-232, OC-R-233) |
-| **OC-E-119** | Limits in both A and W while `Voltage` or `Used Phases` is 0 | `Effective Charge Limit` compares only the limits in A (OC-R-240, OC-R-247) |
-| **OC-E-120** | `TxProfile` without a transaction ID | belongs to the transaction running on the target connector or EVSE, in every OCPP version. If several connectors of the EVSE have one, it is the transaction of the first of them (OC-R-241) |
-| **OC-E-121** | Clear-charging-profile for connector or EVSE 0 | matches only the profiles installed for 0, not those of single connectors (OC-R-068) |
-| **OC-E-122** | `C_OCPP` `Set` of a limit field or of `Effective Charge Limit` | raises the error for a field that is not settable, and the value stays unchanged (OC-R-238, OC-R-242) |
-| **OC-E-123** | 2.1 charging profile with the purpose `PriorityCharging` or `LocalGeneration` | accepted and stored, but shown in no limit field and left out of `Effective Charge Limit` (OC-R-230, OC-R-234, OC-R-238) |
-| **OC-E-124** | Connector removed while profiles are stored for it | its `TxProfile` profiles are removed, and so are all profiles installed for its connector or EVSE ID when no other connector has that ID (OC-R-230) |
-| **OC-E-125** | `Connector ID` (1.6) or `EVSE ID` (2.x) changed while profiles are stored for the old ID | the profiles keep the old ID and no longer apply to the connector (OC-R-234) |
-| **OC-E-126** | Transaction started on a connector whose transaction is still running | the `TxProfile` profiles of the older transaction are removed (OC-R-072) |
-| **OC-E-127** | 2.x `TxProfile` that arrives before the CSMS has confirmed the transaction start | accepted, because the transaction counts as running once its ID exists, and removed again when the start fails (OC-R-241) |
-| **OC-E-128** | `:edit` confirmed while a `:stop` or `:restart` is still pending | the edit replaces that command, so the stored profiles are kept (OC-R-243, OC-R-248) |
+| **OC-E-116** | A `TriggerMessage` arrives while the registration status (OC-R-225) is not `Accepted`, or one for `BootNotification` arrives after an `Accepted` boot | it is carried out as usual in 1.6, 2.0.1 and 2.1, because OC-R-220 and OC-R-223 restrict only automatic messages (OC-R-230). |
+| **OC-E-117** | A `TriggerMessage` names connector or EVSE `0` | it is treated as naming none, because id `0` is the charge point itself (OC-R-063, OC-R-232). |
+| **OC-E-118** | A `TriggerMessage` for `MeterValues` or `StatusNotification` reaches a client with no connector | it is answered `Rejected`, because there is nothing to send (OC-R-242). |
+| **OC-E-119** | A 2.x `TriggerMessage` for `MeterValues`, `StatusNotification` or `TransactionEvent` names an EVSE the station has and a connector id that EVSE lacks | it is answered `Rejected` and nothing is sent (OC-R-231). An EVSE id, or in 1.6 a connector id, that the station lacks is still answered with the CallError `PropertyConstraintViolation` (OC-R-063). |
+| **OC-E-120** | The connection drops after the answer to a `TriggerMessage` but before all its messages are sent | the remaining ones are neither queued nor resent (OC-R-230, OC-R-234). |
+| **OC-E-121** | A connector is removed after the answer to a `TriggerMessage` but before its message is sent | that message is skipped, and those of the other connectors are still sent (OC-R-230, OC-R-238). |
+| **OC-E-122** | A transaction ends after the answer to a `TriggerMessage` for `TransactionEvent` but before its event is sent | that event is skipped, even when the connector has started another transaction (OC-R-234). |
+| **OC-E-123** | A `Heartbeat` is sent because of a `TriggerMessage` | it does not move the time of the next automatic one (OC-R-060, OC-R-230). |
+| **OC-E-124** | A `TriggerMessage` for `TransactionEvent` arrives before the CSMS has accepted the `Started` event of a transaction | that transaction does not count as live (OC-R-234, OC-R-236). |
+| **OC-E-125** | The CSMS rejects a triggered message or never answers it | the remaining messages of that `TriggerMessage` are still sent (OC-R-238, OC-R-020). |
+| **OC-E-129** | Charging profile with several schedule periods | accepted; the first period's limit holds for the whole duration (OC-R-252) |
+| **OC-E-130** | Charging profile of the kind `Recurring` | accepted; it runs once and does not repeat (OC-R-252) |
+| **OC-E-131** | Charging profile that has already ended on arrival | accepted and stored; it is never valid (OC-R-252, OC-R-253) |
+| **OC-E-132** | Limits in both A and W while `Voltage` or `Used Phases` is 0 | `Effective Charge Limit` compares only the limits in A (OC-R-260, OC-R-267) |
+| **OC-E-133** | `TxProfile` without a transaction ID | belongs to the transaction running on the target connector or EVSE, in every OCPP version. If several connectors of the EVSE have one, it is the transaction of the first of them (OC-R-261) |
+| **OC-E-134** | Clear-charging-profile for connector or EVSE 0 | matches only the profiles installed for 0, not those of single connectors (OC-R-068) |
+| **OC-E-135** | `C_OCPP` `Set` of a limit field or of `Effective Charge Limit` | raises the error for a field that is not settable, and the value stays unchanged (OC-R-258, OC-R-262) |
+| **OC-E-136** | 2.1 charging profile with the purpose `PriorityCharging` or `LocalGeneration` | accepted and stored, but shown in no limit field and left out of `Effective Charge Limit` (OC-R-250, OC-R-254, OC-R-258) |
+| **OC-E-137** | Connector removed while profiles are stored for it | its `TxProfile` profiles are removed, and so are all profiles installed for its connector or EVSE ID when no other connector has that ID (OC-R-250) |
+| **OC-E-138** | `Connector ID` (1.6) or `EVSE ID` (2.x) changed while profiles are stored for the old ID | the profiles keep the old ID and no longer apply to the connector (OC-R-254) |
+| **OC-E-139** | Transaction started on a connector whose transaction is still running | the `TxProfile` profiles of the older transaction are removed (OC-R-072) |
+| **OC-E-140** | 2.x `TxProfile` that arrives before the CSMS has confirmed the transaction start | accepted, because the transaction counts as running once its ID exists, and removed again when the start fails (OC-R-261) |
+| **OC-E-141** | `:edit` confirmed while a `:stop` or `:restart` is still pending | the edit replaces that command, so the stored profiles are kept (OC-R-263, OC-R-268) |
 
 ---
 
