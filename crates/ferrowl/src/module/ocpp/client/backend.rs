@@ -6,6 +6,7 @@
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use serde_json::Value;
 use tokio::sync::RwLock;
@@ -14,6 +15,7 @@ use tokio::sync::mpsc;
 use ferrowl_ocpp::cs::{Client, ClientBuilder, Command, Config, CsActionHandler};
 use ferrowl_ocpp::{Error, Version};
 
+use crate::module::ocpp::client::registration::BootAnswer;
 use crate::module::ocpp::client::view::{ClientState, ClientVersion};
 use crate::module::ocpp::config::device::{ConnectorRef, OcppDeviceConfig};
 use crate::module::ocpp::config::session::OcppSpec;
@@ -538,6 +540,32 @@ pub(crate) async fn send_connector_statuses<V: ClientVersion>(
             let _ = sender.clone().send_scoped(action, scope).await;
         }
     }
+}
+
+/// `connection` is `Registration::connection()` read before the boot was sent. An answer from an
+/// earlier connection is ignored. Every `Accepted` answer, a repeated one included, is followed by
+/// the connector statuses if `Registration::auto_boot`. `Pending` and `Rejected` send none. Returns
+/// `false` when the response carries no known status.
+pub(crate) async fn take_boot_answer<V: ClientVersion>(
+    sender: OcppSender<V>,
+    state: &Arc<parking_lot::RwLock<V::Cs>>,
+    connection: u64,
+    response: &Value,
+) -> bool {
+    let Some(answer) = BootAnswer::from_response(response) else {
+        return false;
+    };
+    let (accepted, auto_boot) = {
+        let mut s = state.write();
+        let accepted = s
+            .registration_mut()
+            .answered(connection, answer, Instant::now());
+        (accepted, s.registration().auto_boot())
+    };
+    if accepted && auto_boot {
+        send_connector_statuses(sender, state).await;
+    }
+    true
 }
 
 /// A transaction-stop message still to be sent, for the connector that held the transaction.
@@ -1458,5 +1486,106 @@ mod tests {
         let messages = messages.read().await;
         assert!(messages.iter().any(|m| m.name == "StopTransaction"));
         assert!(messages.iter().all(|m| m.name != "StatusNotification"));
+    }
+
+    /// Runs `take_boot_answer` for a 1.6 station with connectors 1 and 2 and `auto_boot`, after
+    /// `before` ran on the state. The connection number is read before `before`.
+    async fn boot_answer(
+        auto_boot: bool,
+        response: Value,
+        before: impl FnOnce(&mut crate::module::ocpp::client::v1_6::state::CsState),
+    ) -> (bool, &'static str, Vec<(String, Value)>) {
+        use crate::module::ocpp::client::v1_6::state::CsState;
+
+        let messages: Messages = Default::default();
+        let mut cs = CsState::default();
+        cs.add_connector(1);
+        cs.add_connector(2);
+        cs.registration_mut().set_auto_boot(auto_boot);
+        let connection = cs.registration().connection();
+        before(&mut cs);
+        let state = Arc::new(parking_lot::RwLock::new(cs));
+
+        let known = take_boot_answer(
+            OcppSender::<ferrowl_ocpp::V1_6>::detached(messages.clone()),
+            &state,
+            connection,
+            &response,
+        )
+        .await;
+
+        let sent = messages
+            .read()
+            .await
+            .iter()
+            .filter(|m| m.direction == Dir::Out)
+            .map(|m| (m.name.clone(), m.payload.clone()))
+            .collect();
+        let label = state.read().registration().label();
+        (known, label, sent)
+    }
+
+    #[tokio::test]
+    /// OC-R-224, OC-R-225 — an `Accepted` answer is taken as the registration status and followed
+    /// by one `StatusNotification` per connector.
+    async fn ut_accepted_boot_answer_sends_the_statuses() {
+        let (known, label, sent) = boot_answer(
+            true,
+            json!({ "status": "Accepted", "interval": 60 }),
+            |_| {},
+        )
+        .await;
+
+        assert!(known);
+        assert_eq!(label, "Accepted");
+        let connectors: Vec<(&str, i64)> = sent
+            .iter()
+            .map(|(name, payload)| {
+                (
+                    name.as_str(),
+                    payload["connectorId"].as_i64().expect("connectorId"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            connectors,
+            vec![("StatusNotification", 1), ("StatusNotification", 2)]
+        );
+    }
+
+    #[tokio::test]
+    /// OC-R-224 — no status follows with the automatic boot off, or for `Pending` or `Rejected`.
+    async fn ut_boot_answer_sends_no_status() {
+        for (auto_boot, status) in [(false, "Accepted"), (true, "Pending"), (true, "Rejected")] {
+            let (known, label, sent) =
+                boot_answer(auto_boot, json!({ "status": status }), |_| {}).await;
+
+            assert!(known, "{status}");
+            assert_eq!(label, status);
+            assert!(sent.is_empty(), "{status}: {sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    /// OC-R-225 — an answer to a boot of an earlier connection sets no status and sends nothing.
+    async fn ut_boot_answer_of_an_earlier_connection_is_ignored() {
+        let (known, label, sent) = boot_answer(true, json!({ "status": "Accepted" }), |cs| {
+            cs.registration_mut().disconnected()
+        })
+        .await;
+
+        assert!(known);
+        assert_eq!(label, "None");
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    #[tokio::test]
+    /// OC-R-225 — an answer with an unknown status leaves the registration status as it is.
+    async fn ut_boot_answer_without_a_known_status() {
+        let (known, label, sent) = boot_answer(true, json!({ "status": "Maybe" }), |_| {}).await;
+
+        assert!(!known);
+        assert_eq!(label, "None");
+        assert!(sent.is_empty(), "{sent:?}");
     }
 }

@@ -5,11 +5,13 @@
 use std::time::Instant;
 
 use crate::app::Level;
-use crate::module::ocpp::client::backend::{DEFAULT_HEARTBEAT_SECS, TICKS_PER_SEC};
+use crate::module::ocpp::client::backend::{
+    DEFAULT_HEARTBEAT_SECS, TICKS_PER_SEC, take_boot_answer,
+};
 use crate::module::ocpp::client::lua_sim::{
     ClientFields, merge_overrides, run_client_script_once, run_client_sim,
 };
-use crate::module::ocpp::client::registration::{BootAnswer, RegistrationStatus};
+use crate::module::ocpp::client::registration::RegistrationStatus;
 use crate::module::ocpp::config::device::{ConfigKeyDef, OcppDeviceConfig};
 use crate::module::ocpp::config::session::OcppRole;
 use crate::module::ocpp::lock::{HasState, with_state, with_state_mut};
@@ -120,6 +122,8 @@ impl<V: ClientVersion> ClientView<V> {
     }
 
     fn make_handler(&self) -> V::Handler {
+        let auto_boot = self.spec.auto_boot.unwrap_or(true);
+        self.with_state_mut(|s| s.registration_mut().set_auto_boot(auto_boot));
         V::handler(
             self.backend.online_handle(),
             self.backend.messages_handle(),
@@ -302,7 +306,6 @@ impl<V: ClientVersion> ClientView<V> {
         // `TransactionEvent(Started)`) is followed by a coupled `StatusNotification` once the
         // start is acknowledged.
         let is_tx_start = name == "StartTransaction" || started_tx.is_some();
-        let auto_boot = self.spec.auto_boot.unwrap_or(true);
         // OC-R-215, OC-E-106: a stop is followed by the status whether or not the CSMS accepts it.
         let is_tx_end = name == "StopTransaction"
             || (name == "TransactionEvent"
@@ -315,26 +318,11 @@ impl<V: ClientVersion> ClientView<V> {
                             V::apply_post_send(s, &name, scope, started_tx.as_deref(), &response);
                         });
                         if let Some(connection) = boot_connection {
-                            let accepted = with_state_mut(&state, |s| {
-                                let registration = s.registration_mut();
-                                match BootAnswer::from_response(&response) {
-                                    Some(answer) => {
-                                        registration.answered(connection, answer, Instant::now())
-                                    }
-                                    None => {
-                                        if automatic_boot {
-                                            registration.boot_failed(connection, Instant::now());
-                                        }
-                                        false
-                                    }
-                                }
-                            });
-                            if accepted && auto_boot {
-                                crate::module::ocpp::client::backend::send_connector_statuses(
-                                    sender.clone(),
-                                    &state,
-                                )
-                                .await;
+                            let known =
+                                take_boot_answer(sender.clone(), &state, connection, &response)
+                                    .await;
+                            if !known && automatic_boot {
+                                automatic_boot_failed(&state, boot_connection);
                             }
                         }
                         if is_tx_start || is_tx_end {
@@ -874,6 +862,7 @@ mod tests {
     use super::*;
     use crate::module::ocpp::client::backend::Dir;
     use crate::module::ocpp::client::backend::testing::{Calls, Fault, start_csms};
+    use crate::module::ocpp::client::registration::BootAnswer;
     use crate::module::ocpp::client::v2_0_1::state::CsState as CsState2x;
     use crate::module::ocpp::config::session::{OcppProtocol, OcppRole, OcppSpec, OcppVersion};
     use crate::module::view::ModuleView;
