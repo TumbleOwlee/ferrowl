@@ -18,7 +18,7 @@
 use crate::module::ocpp::client::backend::rfc3339_now;
 use crate::module::ocpp::client::config::ConfigKey;
 use crate::module::ocpp::client::registration::Registration;
-use crate::module::ocpp::client::v2_0_1::state::{ChargingState, CsState};
+use crate::module::ocpp::client::v2_0_1::state::{ChargingState, ConnectorState, CsState};
 use crate::module::ocpp::client::view::{
     ClientState, EditField, EditKind, EditOverlay, NvRowData, PHASE_CHOICES, ResolvedEdit, choice,
     number, parse_id, text_input,
@@ -467,15 +467,32 @@ pub(crate) fn rollback_tx(s: &mut CsState, scope: Scope, started_tx: Option<&str
 pub(crate) fn active_meter_scopes(s: &CsState) -> Vec<Scope> {
     s.connectors
         .iter()
-        .filter(|c| c.transaction_id.is_some() && c.tx_confirmed)
+        .filter(|c| has_live_tx(c))
         .map(|c| Scope::evse(c.evse_id, None))
+        .collect()
+}
+
+fn has_live_tx(c: &ConnectorState) -> bool {
+    c.transaction_id.is_some() && c.tx_confirmed
+}
+
+/// The IDs of the live transactions on `connectors`, in that order.
+pub(crate) fn live_transactions(s: &CsState, connectors: &[ConnectorRef]) -> Vec<String> {
+    connectors
+        .iter()
+        .filter_map(|r| {
+            s.connectors
+                .iter()
+                .find(|c| Some(c.evse_id) == r.evse && c.connector_id == r.connector)
+        })
+        .filter(|c| has_live_tx(c))
+        .filter_map(|c| c.transaction_id.clone())
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::module::ocpp::client::v2_0_1::state::ConnectorState;
 
     /// A CS with the given EVSE ids seeded via `add_connector` at connector ids 1..=n.
     fn state_with(evses: &[i64]) -> CsState {

@@ -36,7 +36,7 @@ Supported capabilities (grouped by area):
 - **Reservations** — `ReserveNow` / `CancelReservation`, per connector.
 - **Authorization** — RFID accept-lists, both station-wide and per-connector, plus local-list management.
 - **Smart charging** — charging profiles and per-purpose charge limits, including stack-level reject.
-- **Remote control** — remote (1.6) / requested (2.0.1, 2.1) start & stop, availability changes, reset, firmware update and diagnostics.
+- **Remote control** — remote (1.6) / requested (2.0.1, 2.1) start & stop, availability changes, reset, message triggers, firmware update and diagnostics.
 - **OCPP 2.0.1 extras** — variable get/set and monitoring, display messages, certificate management, and the EVSE/connector object model.
 - **OCPP 2.1 extras** — DER control (get/clear/set), tariffs, priority charging, settlement and web-payment notifications, battery swapping. Most 2.1-only actions get a typed send dialog; a few whose payload is an inherently nested/repeated structure (battery data, certificate-chain-status requests, DER-control reports, full tariff objects, periodic-event-stream setup, dynamic-schedule updates) stay on the raw-JSON editor.
 

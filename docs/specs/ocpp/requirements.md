@@ -406,6 +406,38 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-069** — A reservation is recorded at the level the request targets (charge point or connector) and cleared by a cancellation carrying the same reservation id, at whichever level holds it.
 
+**OC-R-242** — A `TriggerMessage` for `BootNotification`, `Heartbeat`, `MeterValues` or `StatusNotification` is answered `Accepted`.
+
+**OC-R-230** — After answering a `TriggerMessage` for `BootNotification`, `Heartbeat`, `MeterValues` or `StatusNotification` with `Accepted` (OC-R-242), the CS transmits the requested message.
+
+**OC-R-231** — A `TriggerMessage` for `MeterValues`, `StatusNotification` or `TransactionEvent` that names a connector covers only that connector.
+
+**OC-R-244** — A 2.x `TriggerMessage` for `MeterValues`, `StatusNotification` or `TransactionEvent` that names an EVSE but no connector covers every connector of that EVSE.
+
+**OC-R-232** — A `TriggerMessage` for `MeterValues`, `StatusNotification` or `TransactionEvent` that names no connector or EVSE covers every connector.
+
+**OC-R-245** — The CS transmits one `MeterValues` or `StatusNotification` per connector that the `TriggerMessage` covers.
+
+**OC-R-238** — The CS transmits the messages of one `TriggerMessage` one at a time, in the order the client view lists the connectors.
+
+**OC-R-233** — The CS transmits triggered `MeterValues` (OC-R-230) whether or not the connector has a live transaction, unlike the automatic ones (OC-R-061).
+
+**OC-R-239** — Every meter sample the CS transmits because of a `TriggerMessage` carries the reading context `Trigger`.
+
+**OC-R-241** — A 2.x `BootNotification` sent under OC-R-230 carries the reason `Triggered`.
+
+**OC-R-243** — A 2.x `TriggerMessage` for `TransactionEvent` that covers a live transaction is answered `Accepted`.
+
+**OC-R-234** — After answering a 2.x `TriggerMessage` for `TransactionEvent` with `Accepted` (OC-R-243), the CS transmits one `TransactionEvent` with `eventType=Updated` per live transaction covered.
+
+**OC-R-235** — A `TransactionEvent` sent under OC-R-234 carries the trigger reason `Trigger`.
+
+**OC-R-240** — A `TransactionEvent` sent under OC-R-234 carries the current meter samples of the connector that holds the transaction.
+
+**OC-R-236** — A 2.x `TriggerMessage` for `TransactionEvent` that covers no live transaction is answered `Rejected`.
+
+**OC-R-237** — A `TriggerMessage` for any message not named in OC-R-230 or OC-R-234 is answered `NotImplemented`.
+
 ### Transactions
 
 **OC-R-070** — A remotely started transaction mints a local transaction id, puts the targeted connector (absent an explicit target, the first) into the in-use status OC-R-122 names, and transmits the transaction-start message (`StartTransaction` for 1.6, `TransactionEvent` with `eventType=Started` for 2.0.1/2.1) through the same send path the RFID/operator flow uses, so the CSMS learns the id via the normal wire message.
@@ -492,7 +524,7 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-227** — A client device config carries the switch `auto_boot` for the automatic boot, on when the key is missing.
 
-**OC-R-219** — With the automatic boot off (OC-R-227), the CS sends no `BootNotification` by itself.
+**OC-R-219** — With the automatic boot off (OC-R-227), the CS sends no `BootNotification` by itself, except one that a `TriggerMessage` requests (OC-R-230).
 
 ### Start, stop and restart
 

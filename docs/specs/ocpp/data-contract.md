@@ -199,7 +199,7 @@ The CSMS answers CS-originated Calls with the `Default`-derived response, except
 | authorization | accept/reject status, gated by RFID accept-lists | OC-R-073, OC-R-074, OC-R-075, OC-R-076 |
 | transaction start | freshly minted unique transaction id plus accept/reject status | OC-R-073 |
 
-The CS answers CSMS-originated Calls from its own state where modelled (configuration read/write, reset, availability, reservations, remote start/stop, charging-profile set/clear, unlock), default-accepting everything else.
+The CS answers CSMS-originated Calls from its own state where modelled (configuration read/write, reset, availability, reservations, remote start/stop, charging-profile set/clear, unlock, message trigger), default-accepting everything else.
 
 ---
 
