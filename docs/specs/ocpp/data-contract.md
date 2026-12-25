@@ -138,7 +138,7 @@ State split by level, shared between the view, the inbound handler, and the Lua 
 | status | `Status` | the version's connector/EVSE status enum | OC-R-058, OC-R-122, SC-R-085 |
 | charging state (2.x only) | `Charging State` | the OCPP 2.x `ChargingStateEnumType`, default `Idle`, reported in every client-built `TransactionEvent` | OC-R-198, OC-R-199, OC-R-202, OC-R-203, SC-R-085 |
 | RFID tag | `RFID` | id tag this connector presents | OC-R-058, SC-R-085 |
-| transaction | — | 1.6: integer id assigned by the CSMS. 2.x: locally minted string id plus sequence counter and *confirmed* flag | OC-R-058, OC-R-070 |
+| transaction | — | 1.6: integer id assigned by the CSMS. 2.x: locally minted string id plus sequence counter and *confirmed* flag. The id and the counter also feed a script's raw `TransactionEvent` | OC-R-058, OC-R-070, OC-R-270, OC-R-271 |
 | charging limits | `Charge Limit`, `Default Charge Limit`, `Max Charge Limit`; 2.x also `External Charge Limit` | read-only, computed from the stored charging profiles. Each field has its own rate unit. `Charge Limit` is `TxProfile`. `Default Charge Limit` is `TxDefaultProfile`. `Max Charge Limit` is `ChargePointMaxProfile` in 1.6 and `ChargingStationMaxProfile` in 2.x. `External Charge Limit` is `ChargingStationExternalConstraints`. It exists in 2.x only. | OC-R-058, OC-R-254, OC-R-262, SC-R-085 |
 | effective charging limit | `Effective Charge Limit` | read-only, the lowest limit that applies now, with its unit | OC-R-258, SC-R-085 |
 | reservation | `Reserved RFID`, `Reservation ID` | id tag + reservation id of a connector-level reservation | OC-R-058, SC-R-085 |

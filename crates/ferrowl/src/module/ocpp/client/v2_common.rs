@@ -18,6 +18,7 @@
 use crate::module::ocpp::client::backend::rfc3339_now;
 use crate::module::ocpp::client::charging::ClearCriteria;
 use crate::module::ocpp::client::config::ConfigKey;
+use crate::module::ocpp::client::lua_sim::merge_overrides;
 use crate::module::ocpp::client::registration::Registration;
 use crate::module::ocpp::client::v2_0_1::state::{ChargingState, ConnectorState, CsState};
 use crate::module::ocpp::client::view::{
@@ -27,6 +28,7 @@ use crate::module::ocpp::client::view::{
 use crate::module::ocpp::config::device::ConnectorRef;
 use crate::module::ocpp::scope::{Scope, evse_id};
 use ferrowl_lua::module::ValueType;
+use ferrowl_ocpp::Version;
 
 /// The EVSE id an inbound Call targets, from a nested `evse.id` or a top-level `evseId`. A bare
 /// `connectorId` is ignored: in 2.0.1 messages are addressed by EVSE only.
@@ -441,6 +443,63 @@ pub(crate) fn stop_event(s: &mut CsState, scope: Scope) -> Option<serde_json::Va
     }))
 }
 
+/// Builds a script's raw `TransactionEvent` for the running transaction of the connector `scope`
+/// resolves to. Changes `s` only when it returns `Ok`. The error says why nothing is sent.
+pub(crate) fn script_transaction_event<V: Version>(
+    s: &mut CsState,
+    scope: Scope,
+    overrides: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let index = connector_index(s, scope);
+    let id = index
+        .map(|i| s.connectors[i].connector_id)
+        .or(scope.connector);
+    let CsState {
+        connectors,
+        profiles,
+        ..
+    } = s;
+    let running = index.and_then(|i| {
+        let tx = connectors[i].transaction_id.clone()?;
+        Some((&mut connectors[i], tx))
+    });
+    let name = id.map_or_else(String::new, |id| id.to_string());
+    let Some((c, tx)) = running else {
+        return Err(format!(
+            "not sent: connector {name} has no running transaction"
+        ));
+    };
+
+    let mut payload = V::default_action("TransactionEvent")
+        .and_then(|a| V::encode_action(&a).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    merge_overrides(
+        &mut payload,
+        serde_json::json!({
+            "eventType": "Updated",
+            "timestamp": rfc3339_now(),
+            "seqNo": c.seq_no,
+            "transactionInfo": { "transactionId": tx, "chargingState": c.charging_state.as_str() },
+            "evse": { "id": c.evse_id, "connectorId": c.connector_id },
+        }),
+    );
+    merge_overrides(&mut payload, overrides);
+    V::decode_call("TransactionEvent", payload.clone())
+        .map_err(|e| format!("invalid payload: {e}"))?;
+    if payload["eventType"] == "Started" {
+        return Err(format!(
+            "not sent: connector {name} has a running transaction, use StartTransaction to start one"
+        ));
+    }
+
+    c.next_seq();
+    if payload["eventType"] == "Ended" {
+        c.end_tx(profiles);
+        payload["transactionInfo"]["chargingState"] = c.charging_state.as_str().into();
+    }
+    Ok(payload)
+}
+
 pub(crate) fn apply_post_send(
     s: &mut CsState,
     _name: &str,
@@ -505,6 +564,7 @@ pub(crate) fn live_transactions(s: &CsState, connectors: &[ConnectorRef]) -> Vec
 mod tests {
     use super::*;
     use crate::module::ocpp::client::charging::{Assignment, ChargingProfile, Limit, ProfileStore};
+    use crate::module::ocpp::client::view::ClientVersion;
     use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType as Purpose;
 
     /// A CS with the given EVSE ids seeded via `add_connector` at connector ids 1..=n.
@@ -890,5 +950,256 @@ mod tests {
         s.connectors[0].tx_confirmed = true;
         s.connectors[1].start_tx(&mut s.profiles); // unconfirmed
         assert_eq!(active_meter_scopes(&s), vec![Scope::evse(1, None)]);
+    }
+
+    /// A CS whose first connector runs a transaction, with the ID its `Started` event carried.
+    fn started(evses: &[i64]) -> (CsState, serde_json::Value) {
+        let mut s = state_with(evses);
+        let start = start_event(&mut s, Scope::evse(evses[0], None));
+        (s, start["transactionInfo"]["transactionId"].clone())
+    }
+
+    #[test]
+    /// OC-R-270, OC-R-271, OC-R-272, OC-R-273, OC-R-278, OC-R-209 — a script's event carries the running transaction's ID and next sequence number, the current time, the EVSE and connector, the charging state and the type `Updated`.
+    fn ut_script_event_describes_the_running_transaction() {
+        fn check<V: Version>() {
+            let (mut s, tx) = started(&[1]);
+            s.connectors[0].charging_state = ChargingState::SuspendedEVSE;
+            let at = Scope::evse(1, Some(1));
+            let before = rfc3339_now();
+            let ev = script_transaction_event::<V>(&mut s, at, serde_json::json!({}))
+                .expect("the transaction runs");
+            let after = rfc3339_now();
+            assert_eq!(ev["eventType"], "Updated");
+            assert_eq!(ev["transactionInfo"]["transactionId"], tx);
+            assert_eq!(ev["transactionInfo"]["chargingState"], "SuspendedEVSE");
+            assert_eq!(ev["seqNo"], 1);
+            assert_eq!(ev["evse"], serde_json::json!({ "id": 1, "connectorId": 1 }));
+            let stamp = ev["timestamp"].as_str().expect("a timestamp");
+            assert!(
+                before.as_str() <= stamp && stamp <= after.as_str(),
+                "{stamp}"
+            );
+            assert!(V::decode_call("TransactionEvent", ev).is_ok());
+            let next = script_transaction_event::<V>(&mut s, at, serde_json::json!({}))
+                .expect("the transaction runs");
+            assert_eq!(next["seqNo"], 2);
+        }
+        check::<ferrowl_ocpp::V2_0_1>();
+        check::<ferrowl_ocpp::V2_1>();
+    }
+
+    #[test]
+    /// OC-E-148 — without an override the event carries the first trigger reason of its version.
+    fn ut_script_event_default_trigger_reason() {
+        fn check<V: Version>(expected: &str) {
+            let (mut s, _) = started(&[1]);
+            let ev =
+                script_transaction_event::<V>(&mut s, Scope::evse(1, None), serde_json::json!({}))
+                    .expect("the transaction runs");
+            assert_eq!(ev["triggerReason"], expected);
+        }
+        check::<ferrowl_ocpp::V2_0_1>("Authorized");
+        check::<ferrowl_ocpp::V2_1>("AbnormalCondition");
+    }
+
+    #[test]
+    /// OC-R-274, OC-E-143 — an override replaces the filled-in value, and the transaction's own count goes on as without it.
+    fn ut_script_event_overrides_win() {
+        fn check<V: Version>() {
+            let (mut s, _) = started(&[1]);
+            let at = Scope::evse(1, None);
+            let overrides = serde_json::json!({
+                "seqNo": 99,
+                "timestamp": "2026-01-01T00:00:00Z",
+                "triggerReason": "ChargingStateChanged",
+            });
+            let ev =
+                script_transaction_event::<V>(&mut s, at, overrides).expect("the transaction runs");
+            assert_eq!(ev["seqNo"], 99);
+            assert_eq!(ev["timestamp"], "2026-01-01T00:00:00Z");
+            assert_eq!(ev["triggerReason"], "ChargingStateChanged");
+            let next = script_transaction_event::<V>(&mut s, at, serde_json::json!({}))
+                .expect("the transaction runs");
+            assert_eq!(next["seqNo"], 2);
+        }
+        check::<ferrowl_ocpp::V2_0_1>();
+        check::<ferrowl_ocpp::V2_1>();
+    }
+
+    #[test]
+    /// OC-R-275, OC-R-072, OC-R-205, OC-R-206 — a script's `Ended` removes the transaction and its `TxProfile` profiles, sets `Available` and `Idle`, and reports `Idle`.
+    fn ut_script_ended_ends_the_transaction() {
+        fn check<V: Version>() {
+            let (mut s, tx) = started(&[1]);
+            let default = profile(2, Purpose::TxDefaultProfile, 1, "");
+            let running = tx.as_str().expect("a started transaction");
+            s.profiles = store(&[profile(1, Purpose::TxProfile, 1, running), default.clone()]);
+            s.connectors[0].charging_state = ChargingState::Charging;
+            let ev = script_transaction_event::<V>(
+                &mut s,
+                Scope::evse(1, None),
+                serde_json::json!({
+                    "eventType": "Ended",
+                    "triggerReason": "EnergyLimitReached",
+                }),
+            )
+            .expect("the transaction runs");
+            assert_eq!(ev["triggerReason"], "EnergyLimitReached");
+            assert_eq!(ev["transactionInfo"]["transactionId"], tx);
+            assert_eq!(ev["transactionInfo"]["chargingState"], "Idle");
+            let c = &s.connectors[0];
+            assert_eq!(c.transaction_id, None);
+            assert_eq!(c.status, "Available");
+            assert_eq!(c.charging_state, ChargingState::Idle);
+            assert_eq!(s.profiles, store(&[default]));
+        }
+        check::<ferrowl_ocpp::V2_0_1>();
+        check::<ferrowl_ocpp::V2_1>();
+    }
+
+    #[test]
+    /// OC-R-276 — without a running transaction no event of any type is built.
+    fn ut_script_event_without_transaction_is_refused() {
+        fn check<V: Version>() {
+            let mut s = state_with(&[1]);
+            for overrides in [
+                serde_json::json!({}),
+                serde_json::json!({ "eventType": "Started" }),
+                serde_json::json!({ "eventType": "Updated" }),
+                serde_json::json!({ "eventType": "Ended" }),
+            ] {
+                assert_eq!(
+                    script_transaction_event::<V>(&mut s, Scope::evse(1, None), overrides),
+                    Err("not sent: connector 1 has no running transaction".to_string())
+                );
+            }
+            assert_eq!(s.connectors[0].seq_no, 0);
+            s.connectors.clear();
+            assert_eq!(
+                script_transaction_event::<V>(
+                    &mut s,
+                    Scope::evse(1, Some(7)),
+                    serde_json::json!({}),
+                ),
+                Err("not sent: connector 7 has no running transaction".to_string())
+            );
+        }
+        check::<ferrowl_ocpp::V2_0_1>();
+        check::<ferrowl_ocpp::V2_1>();
+    }
+
+    #[test]
+    /// OC-E-101, OC-E-144 — overrides that make the payload invalid build no event and change neither the count nor the transaction.
+    fn ut_script_event_invalid_payload_changes_nothing() {
+        fn check<V: Version>() {
+            let (mut s, tx) = started(&[1]);
+            for overrides in [
+                serde_json::json!({ "transactionInfo": "x" }),
+                serde_json::json!({ "evse": "x" }),
+                serde_json::json!({ "eventType": "Ended", "seqNo": "x" }),
+            ] {
+                let refused =
+                    script_transaction_event::<V>(&mut s, Scope::evse(1, None), overrides)
+                        .expect_err("the payload does not decode");
+                assert!(refused.starts_with("invalid payload: "), "{refused}");
+            }
+            let c = &s.connectors[0];
+            assert_eq!(c.seq_no, 1);
+            assert_eq!(c.transaction_id.as_deref(), tx.as_str());
+            assert_eq!(c.status, "Occupied");
+        }
+        check::<ferrowl_ocpp::V2_0_1>();
+        check::<ferrowl_ocpp::V2_1>();
+    }
+
+    #[test]
+    /// OC-R-271 — a script event takes the number after the one a triggered event of the same transaction took.
+    fn ut_script_event_follows_a_triggered_one() {
+        fn check<V: ClientVersion<Cs = CsState>>() {
+            let (mut s, tx) = started(&[1]);
+            let id = tx.as_str().expect("a started transaction");
+            let (_, triggered) =
+                V::triggered_transaction_event(&mut s, id).expect("the transaction runs");
+            let triggered = V::encode_action(&triggered).expect("action encodes");
+            let ev =
+                script_transaction_event::<V>(&mut s, Scope::evse(1, None), serde_json::json!({}))
+                    .expect("the transaction runs");
+            assert_eq!(triggered["seqNo"], 1);
+            assert_eq!(ev["seqNo"], 2);
+        }
+        check::<ferrowl_ocpp::V2_0_1>();
+        check::<ferrowl_ocpp::V2_1>();
+    }
+
+    #[test]
+    /// OC-E-146 — a `Started` during a running transaction is refused and uses no sequence number.
+    fn ut_script_started_is_refused() {
+        fn check<V: Version>() {
+            let (mut s, tx) = started(&[1]);
+            assert_eq!(
+                script_transaction_event::<V>(
+                    &mut s,
+                    Scope::evse(1, None),
+                    serde_json::json!({ "eventType": "Started" }),
+                ),
+                Err("not sent: connector 1 has a running transaction, use StartTransaction to start one".to_string())
+            );
+            assert_eq!(s.connectors[0].seq_no, 1);
+            assert_eq!(s.connectors[0].transaction_id.as_deref(), tx.as_str());
+        }
+        check::<ferrowl_ocpp::V2_0_1>();
+        check::<ferrowl_ocpp::V2_1>();
+    }
+
+    #[test]
+    /// OC-E-147 — a connector ID the station does not have resolves as it does for the start shortcut.
+    fn ut_script_event_unknown_connector_uses_the_first() {
+        fn check<V: Version>() {
+            for (evses, evse) in [([1, 2], 1), ([2, 3], 2)] {
+                let mut s = state_with(&evses);
+                let at = Scope::evse(1, Some(99));
+                let start = start_event(&mut s, at);
+                let ev = script_transaction_event::<V>(&mut s, at, serde_json::json!({}))
+                    .expect("the transaction runs");
+                assert_eq!(
+                    ev["transactionInfo"]["transactionId"],
+                    start["transactionInfo"]["transactionId"]
+                );
+                assert_eq!(
+                    ev["evse"],
+                    serde_json::json!({ "id": evse, "connectorId": 1 })
+                );
+            }
+        }
+        check::<ferrowl_ocpp::V2_0_1>();
+        check::<ferrowl_ocpp::V2_1>();
+    }
+
+    #[test]
+    /// OC-E-102 — an event for any connector of an EVSE uses the first connector's transaction, sequence number, connector ID and charging state.
+    fn ut_script_event_shared_evse_uses_the_first_connector() {
+        fn check<V: Version>() {
+            let (mut s, tx) = started(&[1, 1]);
+            s.connectors[0].charging_state = ChargingState::SuspendedEV;
+            s.connectors[1].charging_state = ChargingState::Charging;
+            let second = (s.connectors[1].seq_no, s.connectors[1].status.clone());
+            let ev = script_transaction_event::<V>(
+                &mut s,
+                Scope::evse(1, Some(2)),
+                serde_json::json!({}),
+            )
+            .expect("the transaction runs");
+            assert_eq!(ev["transactionInfo"]["transactionId"], tx);
+            assert_eq!(ev["transactionInfo"]["chargingState"], "SuspendedEV");
+            assert_eq!(ev["seqNo"], 1);
+            assert_eq!(ev["evse"]["connectorId"], 1);
+            let c = &s.connectors[1];
+            assert_eq!((c.seq_no, c.status.clone()), second);
+            assert_eq!(c.transaction_id, None);
+            assert_eq!(c.charging_state, ChargingState::Charging);
+        }
+        check::<ferrowl_ocpp::V2_0_1>();
+        check::<ferrowl_ocpp::V2_1>();
     }
 }

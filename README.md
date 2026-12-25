@@ -887,6 +887,18 @@ buttons; an optional table of overrides is shallow-merged over it. The call retu
 action is queued, or `false` on an argument error. The result of the exchange with the CSMS appears
 in the module's Messages table, not in the return value.
 
+On a 2.0.1 or 2.1 client, `C_OCPP:Connector(id):TransactionEvent(overrides?)` differs from the send
+dialog of the same action:
+
+- The event names the connector's running transaction. The client fills in its ID, the next sequence
+  number, the current time, the EVSE, the connector and the charging state.
+- `eventType` is `Updated` unless you override it.
+- Overrides of top-level text, number and boolean fields replace the filled-in values. An override of
+  `transactionInfo` or `evse` makes the payload invalid.
+- `eventType = "Ended"` also ends the transaction, as `StopTransaction()` does.
+- Nothing is sent without a running transaction, for `eventType = "Started"` or for an invalid
+  payload. Only the module log shows the reason, and the call still returns `true`.
+
 ```
 Method:   C_OCPP:<Action>(overrides?)
           e.g. C_OCPP:Authorize(), C_OCPP:StartTransaction(), C_OCPP:MeterValues()

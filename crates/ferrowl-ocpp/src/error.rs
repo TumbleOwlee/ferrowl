@@ -132,6 +132,10 @@ pub enum Error {
     Call(CallError),
     #[error("internal channel closed")]
     ChannelClosed,
+
+    /// The command channel holds its maximum of unsent commands.
+    #[error("too many unsent messages")]
+    ChannelFull,
     /// OC-R-048 — a connection that completed its WebSocket handshake was subsequently dropped
     /// (peer close, read error, or write failure), as opposed to a failed dial.
     #[error("the connection to the peer was dropped")]

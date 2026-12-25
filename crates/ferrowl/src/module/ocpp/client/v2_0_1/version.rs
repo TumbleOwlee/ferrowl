@@ -187,6 +187,14 @@ impl ClientVersion for V2_0_1 {
         common::stop_event(s, scope)
     }
 
+    fn script_transaction_event(
+        s: &mut CsState,
+        scope: Scope,
+        overrides: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        common::script_transaction_event::<V2_0_1>(s, scope, overrides)
+    }
+
     fn apply_post_send(
         s: &mut CsState,
         name: &str,
@@ -264,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    /// OC-R-207, OC-R-209 — the prefill sets `transactionInfo.chargingState` from the connector, on the template and on the skeleton, and the result still decodes.
+    /// OC-R-207 — the prefill sets `transactionInfo.chargingState` from the connector, on the template and on the skeleton, and the result still decodes.
     fn ut_prefill_sets_charging_state_from_connector() {
         use crate::module::ocpp::client::v2_0_1::state::ChargingState;
         let mut s = state();

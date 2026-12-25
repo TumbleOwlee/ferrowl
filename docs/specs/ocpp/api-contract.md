@@ -379,3 +379,10 @@ A client does **not** connect on creation — `:start` required. A server binds 
 |---|---|---|
 | `CsActionHandler::handle_call_with_follow_up` | provided method that returns the answer and an optional `FollowUp`. The default returns the answer of `handle_call` and no follow-up | OC-R-216 |
 | `FollowUp` | boxed `Send` future without a result. It runs after the answer is queued for sending and is dropped on teardown | OC-R-216, OC-E-105 |
+
+## Outbound Call queue
+
+| Item | Shape | Req |
+|---|---|---|
+| `cs::Client::call_via` | puts the Call on the client's queue when it is called. The returned future waits only for the answer | OC-R-277 |
+| `Error::ChannelFull` | the client's queue already holds 32 unsent messages | OC-E-149 |
