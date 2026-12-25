@@ -3,8 +3,6 @@
 //! 2.0.1) supplying the version seams.
 
 pub mod backend;
-// Lifted once the client state of every OCPP version owns a `ProfileStore`.
-#[allow(dead_code)]
 pub mod charging;
 pub mod config;
 pub mod handler;

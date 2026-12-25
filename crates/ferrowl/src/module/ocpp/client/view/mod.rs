@@ -1011,9 +1011,10 @@ mod tests {
     }
 
     #[test]
+    /// OC-R-238, OC-R-242 — the limit rows have no edit field, so the operator cannot change them.
     fn edit_field_conn_rows_align_v2_0_1() {
         use crate::module::ocpp::client::v2_0_1::state::ConnectorState;
-        let rows = ConnectorState::new(1, 1).rows();
+        let rows = ConnectorState::new(1, 1).rows(&Default::default());
         for (i, row) in rows.iter().enumerate() {
             match V2_0_1::conn_edit_field(i) {
                 Some(f) => assert_eq!(f.label(), row.name, "row {i} label mismatch"),

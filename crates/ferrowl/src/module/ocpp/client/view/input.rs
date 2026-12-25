@@ -515,14 +515,12 @@ mod tests {
                 "{label}"
             );
             assert!(
-                c201.connector(1).unwrap().get_field(label).is_some(),
+                c201.conn_field(c201.connector(1).unwrap(), label).is_some(),
                 "{label}"
             );
         }
         assert!(
-            c201.connector(1)
-                .unwrap()
-                .get_field(client_label("EvseId"))
+            c201.conn_field(c201.connector(1).unwrap(), client_label("EvseId"))
                 .is_some()
         );
     }

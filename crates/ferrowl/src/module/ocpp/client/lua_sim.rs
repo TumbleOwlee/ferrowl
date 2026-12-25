@@ -388,7 +388,7 @@ impl ClientFields for crate::module::ocpp::client::v2_0_1::state::CsState {
         self.connectors.iter().map(|c| c.connector_id).collect()
     }
     fn conn_get(&self, id: i64, name: &str) -> Option<ValueType> {
-        self.connector(id).and_then(|c| c.get_field(name))
+        self.connector(id).and_then(|c| self.conn_field(c, name))
     }
     fn conn_set(&mut self, id: i64, name: &str, value: ValueType) -> bool {
         self.connector_mut(id)
@@ -576,6 +576,44 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    /// OC-R-242, OC-E-122 — a 2.x script reads `External Charge Limit` and cannot set it.
+    fn ut_v2_external_limit_field_is_not_settable() {
+        use crate::module::ocpp::client::charging::{Assignment, ChargingProfile, Limit};
+        use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType as Purpose;
+
+        let mut s = Cs201::default();
+        s.profiles.install(ChargingProfile {
+            id: 1,
+            assignment: Assignment::General {
+                purpose: Purpose::ChargingStationExternalConstraints,
+                id: 1,
+            },
+            stack_level: 0,
+            start_ms: 0,
+            duration_s: None,
+            valid_from_ms: None,
+            valid_to_ms: None,
+            limit: Limit {
+                value: 16.0,
+                unit: Default::default(),
+            },
+        });
+        let handle = ClientCsHandle::new(Arc::new(RwLock::new(s)), queue(), StatusCell::default());
+        let conn = handle.connector(1);
+        let field = "External Charge Limit";
+        let error = conn
+            .write(field.into(), ValueType::Float(1.0))
+            .expect_err(field);
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("cannot set connector field '{field}'")),
+            "{error}"
+        );
+        assert!(matches!(conn.read(field.into()), Ok(ValueType::Float(v)) if v == 16.0));
     }
 
     #[test]

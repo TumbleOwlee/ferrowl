@@ -1,10 +1,12 @@
 //! OCPP 2.0.1 charging-station state, split by level. [`CsState`] holds the CS-wide data (boot
 //! identity, the variable store answering GetVariables / mutated by SetVariables, the latest CSMS
-//! reservation, the registration) plus a list of [`ConnectorState`]s. Each connector carries
+//! reservation, the registration, the accepted charging profiles) plus a list of
+//! [`ConnectorState`]s. Each connector carries
 //! its EVSE id, 2.0.1 status enum, charging state, metering, and a locally-minted string transaction (with a seq
 //! counter). Shared (behind `parking_lot::RwLock`) between view, inbound handler, and Lua sim.
 
 use crate::module::ocpp::client::backend::rfc3339_now;
+use crate::module::ocpp::client::charging::{ConnectorLimits, Limit, ProfileStore};
 pub use crate::module::ocpp::client::config::ConfigKey;
 use crate::module::ocpp::client::registration::Registration;
 
@@ -90,19 +92,6 @@ pub struct ConnectorState {
     pub tx_confirmed: bool,
     pub seq_no: i32,
     tx_counter: u64,
-    /// Charging limit from the latest `TxProfile` SetChargingProfile (in `limit_unit`), if any.
-    /// Transaction-scoped: cleared when the transaction ends.
-    pub limit: Option<f64>,
-    pub limit_unit: String,
-    /// Charging limit from the latest `TxDefaultProfile` SetChargingProfile (in `default_limit_unit`).
-    pub default_limit: Option<f64>,
-    pub default_limit_unit: String,
-    /// Charging limit from the latest `ChargingStationMaxProfile` SetChargingProfile.
-    pub max_limit: Option<f64>,
-    pub max_limit_unit: String,
-    /// Charging limit from the latest `ChargingStationExternalConstraints` SetChargingProfile.
-    pub external_limit: Option<f64>,
-    pub external_limit_unit: String,
     /// idToken of the latest accepted ReserveNow targeting this EVSE, cleared on a matching
     /// CancelReservation. An evseId-less ReserveNow reserves the station itself (CS-level).
     pub reserved_rfid: Option<String>,
@@ -132,21 +121,17 @@ impl ConnectorState {
             tx_confirmed: false,
             seq_no: 0,
             tx_counter: 0,
-            limit: None,
-            limit_unit: "A".to_string(),
-            default_limit: None,
-            default_limit_unit: "A".to_string(),
-            max_limit: None,
-            max_limit_unit: "A".to_string(),
-            external_limit: None,
-            external_limit_unit: "A".to_string(),
             reserved_rfid: None,
             reservation_id: None,
         }
     }
 
-    /// Mint a fresh transaction id and reset the sequence counter.
-    pub fn start_tx(&mut self) -> String {
+    /// Mint a fresh transaction id and reset the sequence counter. The `TxProfile` profiles of a
+    /// transaction that is still set are removed.
+    pub fn start_tx(&mut self, profiles: &mut ProfileStore) -> String {
+        if let Some(older) = &self.transaction_id {
+            profiles.remove_tx(older);
+        }
         let id = format!("ferrowl-tx-{}-{}", self.connector_id, self.tx_counter);
         self.tx_counter += 1;
         self.seq_no = 0;
@@ -162,17 +147,28 @@ impl ConnectorState {
         n
     }
 
-    /// Clears `transaction_id`, `limit` and `tx_confirmed`, sets `status` to `Available` and
-    /// `charging_state` to `Idle`.
-    pub fn end_tx(&mut self) -> Option<String> {
-        self.limit = None;
+    /// Clears `transaction_id` and `tx_confirmed`, removes that transaction's `TxProfile`
+    /// profiles, sets `status` to `Available` and `charging_state` to `Idle`.
+    pub fn end_tx(&mut self, profiles: &mut ProfileStore) -> Option<String> {
+        let id = self.transaction_id.take();
+        if let Some(id) = &id {
+            profiles.remove_tx(id);
+        }
         self.tx_confirmed = false;
         self.status = "Available".to_string();
         self.charging_state = ChargingState::Idle;
-        self.transaction_id.take()
+        id
     }
 
-    pub fn rows(&self) -> Vec<NvRow> {
+    /// How many of the three phases `Used Phases` names.
+    fn phase_count(&self) -> usize {
+        ["L1", "L2", "L3"]
+            .iter()
+            .filter(|phase| self.phases.split(',').any(|p| p.trim() == **phase))
+            .count()
+    }
+
+    pub fn rows(&self, limits: &ConnectorLimits) -> Vec<NvRow> {
         let nv = |name: &str, unit: &str, value: String| NvRow {
             name: name.to_string(),
             unit: unit.to_string(),
@@ -203,30 +199,11 @@ impl ConnectorState {
                 self.charging_state.as_str().to_string(),
             ),
             nv("RFID", "", self.rfid.clone()),
-            nv(
-                "Charge Limit",
-                &self.limit_unit,
-                self.limit
-                    .map_or_else(|| "—".to_string(), |l| format!("{l:.1}")),
-            ),
-            nv(
-                "Default Charge Limit",
-                &self.default_limit_unit,
-                self.default_limit
-                    .map_or_else(|| "—".to_string(), |l| format!("{l:.1}")),
-            ),
-            nv(
-                "Max Charge Limit",
-                &self.max_limit_unit,
-                self.max_limit
-                    .map_or_else(|| "—".to_string(), |l| format!("{l:.1}")),
-            ),
-            nv(
-                "External Charge Limit",
-                &self.external_limit_unit,
-                self.external_limit
-                    .map_or_else(|| "—".to_string(), |l| format!("{l:.1}")),
-            ),
+            limit_row("Charge Limit", limits.tx.as_ref()),
+            limit_row("Default Charge Limit", limits.default.as_ref()),
+            limit_row("Max Charge Limit", limits.max.as_ref()),
+            limit_row("External Charge Limit", limits.external.as_ref()),
+            limit_row("Effective Charge Limit", limits.effective.as_ref()),
             nv(
                 "Reserved RFID",
                 "",
@@ -244,8 +221,13 @@ impl ConnectorState {
     }
 
     /// Read a connector field by name, for `C_OCPP:Connector(id):Get(name)`.
-    pub fn get_field(&self, name: &str) -> Option<ferrowl_lua::module::ValueType> {
+    pub fn get_field(
+        &self,
+        name: &str,
+        limits: &ConnectorLimits,
+    ) -> Option<ferrowl_lua::module::ValueType> {
         use ferrowl_lua::module::ValueType as Vt;
+        let limit = |l: &Option<Limit>| l.as_ref().map_or(Vt::Nil, |l| Vt::Float(l.value));
         Some(match name {
             "EVSE ID" => Vt::Int(self.evse_id as i128),
             "Connector ID" => Vt::Int(self.connector_id as i128),
@@ -268,22 +250,11 @@ impl ConnectorState {
                 Some(id) => Vt::Int(id as i128),
                 None => Vt::Nil,
             },
-            "Charge Limit" => match self.limit {
-                Some(l) => Vt::Float(l),
-                None => Vt::Nil,
-            },
-            "Default Charge Limit" => match self.default_limit {
-                Some(l) => Vt::Float(l),
-                None => Vt::Nil,
-            },
-            "Max Charge Limit" => match self.max_limit {
-                Some(l) => Vt::Float(l),
-                None => Vt::Nil,
-            },
-            "External Charge Limit" => match self.external_limit {
-                Some(l) => Vt::Float(l),
-                None => Vt::Nil,
-            },
+            "Charge Limit" => limit(&limits.tx),
+            "Default Charge Limit" => limit(&limits.default),
+            "Max Charge Limit" => limit(&limits.max),
+            "External Charge Limit" => limit(&limits.external),
+            "Effective Charge Limit" => limit(&limits.effective),
             _ => return None,
         })
     }
@@ -352,22 +323,6 @@ impl ConnectorState {
                 None => return false,
             },
             ("RFID", Vt::String(s)) => self.rfid.clone_from(s),
-            ("Charge Limit", _) => match num(&value) {
-                Some(n) => self.limit = Some(n),
-                None => return false,
-            },
-            ("Default Charge Limit", _) => match num(&value) {
-                Some(n) => self.default_limit = Some(n),
-                None => return false,
-            },
-            ("Max Charge Limit", _) => match num(&value) {
-                Some(n) => self.max_limit = Some(n),
-                None => return false,
-            },
-            ("External Charge Limit", _) => match num(&value) {
-                Some(n) => self.external_limit = Some(n),
-                None => return false,
-            },
             _ => return false,
         }
         true
@@ -435,6 +390,8 @@ pub struct CsState {
     /// Variable store (component-agnostic name/value), answers GetVariables.
     pub config: Vec<ConfigKey>,
     pub registration: Registration,
+    /// The accepted charging profiles, for all connectors.
+    pub profiles: ProfileStore,
     pub connectors: Vec<ConnectorState>,
 }
 
@@ -475,6 +432,7 @@ impl Default for CsState {
                 var("ChargeProfileMaxStackLevel", "10", false),
             ],
             registration: Registration::default(),
+            profiles: ProfileStore::default(),
             connectors: vec![ConnectorState::new(1, 1)],
         }
     }
@@ -518,6 +476,34 @@ impl CsState {
         self.connectors.push(ConnectorState::new(evse, connector));
         self.connectors.sort_by_key(|c| (c.evse_id, c.connector_id));
         true
+    }
+
+    /// The limits the stored charging profiles give a connector at `now_ms`.
+    pub fn limits(&self, connector: &ConnectorState, now_ms: i64) -> ConnectorLimits {
+        self.profiles.limits(
+            connector.evse_id,
+            now_ms,
+            connector.voltage,
+            connector.phase_count(),
+        )
+    }
+
+    /// Reads one field of a connector, the limits at the current time included.
+    pub fn conn_field(
+        &self,
+        connector: &ConnectorState,
+        name: &str,
+    ) -> Option<ferrowl_lua::module::ValueType> {
+        let now_ms = crate::time::now_unix_ms() as i64;
+        connector.get_field(name, &self.limits(connector, now_ms))
+    }
+
+    /// EVSE ID and transaction ID of each running transaction, in connector order.
+    pub fn running_transactions(&self) -> Vec<(i64, String)> {
+        self.connectors
+            .iter()
+            .filter_map(|c| Some((c.evse_id, c.transaction_id.clone()?)))
+            .collect()
     }
 
     /// Rows for the CS-level state table (boot identity, the latest reservation and the
@@ -580,17 +566,132 @@ impl CsState {
     }
 }
 
+fn limit_row(name: &str, limit: Option<&Limit>) -> NvRow {
+    NvRow {
+        name: name.to_string(),
+        unit: limit.map_or("A", Limit::unit_str).to_string(),
+        value: limit.map_or_else(|| "—".to_string(), |l| format!("{:.1}", l.value)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ChargingState, ConnectorState, CsState};
+    use crate::module::ocpp::client::charging::{
+        Assignment, ChargingProfile, ConnectorLimits, Limit,
+    };
     use ferrowl_lua::module::ValueType as Vt;
+    use ferrowl_ocpp::v2_1::enumerations::charging_profile_purpose::ChargingProfilePurposeEnumType as Purpose;
+    use ferrowl_ocpp::v2_1::enumerations::charging_rate_unit::ChargingRateUnitEnumType as Unit;
+
+    fn a(value: f64) -> Limit {
+        Limit {
+            value,
+            unit: Unit::A,
+        }
+    }
+
+    fn w(value: f64) -> Limit {
+        Limit {
+            value,
+            unit: Unit::W,
+        }
+    }
+
+    /// Install a profile that is valid from time 0 on.
+    fn install(s: &mut CsState, id: i64, assignment: Assignment, limit: Limit) {
+        s.profiles.install(ChargingProfile {
+            id,
+            assignment,
+            stack_level: 0,
+            start_ms: 0,
+            duration_s: None,
+            valid_from_ms: None,
+            valid_to_ms: None,
+            limit,
+        });
+    }
+
+    fn general(purpose: Purpose) -> Assignment {
+        Assignment::General { purpose, id: 1 }
+    }
+
+    fn row(s: &CsState, name: &str) -> (String, String) {
+        let c = s.connector(1).unwrap();
+        let row = c
+            .rows(&s.limits(c, 1))
+            .into_iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("no row {name}"));
+        (row.value, row.unit)
+    }
+
+    fn effective(s: &CsState) -> Option<Vt> {
+        s.conn_field(s.connector(1).unwrap(), "Effective Charge Limit")
+    }
+
+    #[test]
+    /// OC-R-238, OC-R-240 — the row and the field show the lowest limit with its unit, without a
+    /// running transaction, and are empty when there is none.
+    fn ut_effective_limit_row_and_field() {
+        let mut s = CsState::default();
+        assert_eq!(row(&s, "Effective Charge Limit"), ("—".into(), "A".into()));
+        assert!(matches!(effective(&s), Some(Vt::Nil)));
+
+        install(&mut s, 1, general(Purpose::TxDefaultProfile), a(16.0));
+        install(
+            &mut s,
+            2,
+            general(Purpose::ChargingStationExternalConstraints),
+            a(10.0),
+        );
+        assert_eq!(
+            row(&s, "Effective Charge Limit"),
+            ("10.0".into(), "A".into())
+        );
+        assert!(matches!(effective(&s), Some(Vt::Float(v)) if v == 10.0));
+
+        install(
+            &mut s,
+            3,
+            general(Purpose::ChargingStationMaxProfile),
+            w(5000.0),
+        );
+        assert_eq!(
+            row(&s, "Effective Charge Limit"),
+            ("5000.0".into(), "W".into())
+        );
+    }
+
+    #[test]
+    /// OC-R-247 — the conversion counts the phases `Used Phases` names.
+    fn ut_limits_count_the_used_phases() {
+        let mut s = CsState::default();
+        install(&mut s, 1, general(Purpose::TxDefaultProfile), a(10.0));
+        install(
+            &mut s,
+            2,
+            general(Purpose::ChargingStationMaxProfile),
+            w(3000.0),
+        );
+        for (phases, want) in [("L1", a(10.0)), ("L1,L2,L3", w(3000.0))] {
+            s.connectors[0].phases = phases.to_string();
+            assert_eq!(
+                s.limits(&s.connectors[0], 1).effective,
+                Some(want),
+                "{phases}"
+            );
+        }
+    }
 
     #[test]
     /// OC-R-199 — a new 2.x connector's charging state is `Idle`.
     fn ut_charging_state_defaults_to_idle() {
         let c = ConnectorState::new(1, 1);
         assert_eq!(c.charging_state, ChargingState::Idle);
-        assert!(matches!(c.get_field("Charging State"), Some(Vt::String(s)) if s == "Idle"));
+        assert!(
+            matches!(c.get_field("Charging State", &ConnectorLimits::default()), Some(Vt::String(s)) if s == "Idle")
+        );
     }
 
     #[test]
@@ -640,7 +741,9 @@ mod tests {
             c.soc,
         );
         assert!(c.set_field("Charging State", Vt::String("Charging".into())));
-        assert!(matches!(c.get_field("Charging State"), Some(Vt::String(s)) if s == "Charging"));
+        assert!(
+            matches!(c.get_field("Charging State", &ConnectorLimits::default()), Some(Vt::String(s)) if s == "Charging")
+        );
         let after = (
             c.status.clone(),
             c.voltage,
@@ -679,9 +782,14 @@ mod tests {
     fn ut_connector_get_set_field_evse_id() {
         let mut c = ConnectorState::new(1, 1);
         assert!(c.set_field("EVSE ID", Vt::Int(2)));
-        assert!(matches!(c.get_field("EVSE ID"), Some(Vt::Int(2))));
+        assert!(matches!(
+            c.get_field("EVSE ID", &ConnectorLimits::default()),
+            Some(Vt::Int(2))
+        ));
         assert!(c.set_field("Voltage", Vt::Float(400.0)));
-        assert!(matches!(c.get_field("Voltage"), Some(Vt::Float(v)) if v == 400.0));
+        assert!(
+            matches!(c.get_field("Voltage", &ConnectorLimits::default()), Some(Vt::Float(v)) if v == 400.0)
+        );
         assert!(!c.set_field("Unknown", Vt::Bool(true)));
     }
 
@@ -704,11 +812,12 @@ mod tests {
         for row in s.cs_rows() {
             assert!(s.cs_get_field(&row.name).is_some(), "CS label {}", row.name);
         }
-        let c = s.connector_mut(1).unwrap();
-        c.limit = Some(1.0);
-        for row in c.rows() {
+        install(&mut s, 1, general(Purpose::TxDefaultProfile), a(1.0));
+        let c = s.connector(1).unwrap();
+        let limits = s.limits(c, 1);
+        for row in c.rows(&limits) {
             assert!(
-                c.get_field(&row.name).is_some(),
+                c.get_field(&row.name, &limits).is_some(),
                 "connector label {}",
                 row.name
             );
@@ -730,7 +839,10 @@ mod tests {
             assert!(s.cs_get_field(name).is_none(), "cs get {name}");
             assert!(!s.cs_set_field(name, Vt::Int(1)), "cs set {name}");
             let c = s.connector_mut(1).unwrap();
-            assert!(c.get_field(name).is_none(), "conn get {name}");
+            assert!(
+                c.get_field(name, &ConnectorLimits::default()).is_none(),
+                "conn get {name}"
+            );
             assert!(!c.set_field(name, Vt::Int(1)), "conn set {name}");
         }
     }
@@ -740,46 +852,69 @@ mod tests {
     fn ut_view_label_match_is_case_sensitive() {
         let s = CsState::default();
         let c = s.connector(1).unwrap();
-        assert!(c.get_field("Session Energy").is_some());
+        assert!(
+            c.get_field("Session Energy", &ConnectorLimits::default())
+                .is_some()
+        );
         for name in [
             "session energy",
             "Session energy",
             "SessionEnergy ",
             "Session Energy ",
         ] {
-            assert!(c.get_field(name).is_none(), "{name}");
+            assert!(
+                c.get_field(name, &ConnectorLimits::default()).is_none(),
+                "{name}"
+            );
         }
     }
 
     #[test]
-    /// OC-R-072 — ending a transaction clears the transaction state and its limit, and keeps the
-    /// other limits, the metering and the sequence number.
+    /// OC-R-072 — ending a transaction clears the transaction state and removes its `TxProfile`
+    /// profiles, and keeps the other limits, the metering and the sequence number.
     fn ut_end_tx_clears_transaction_state() {
-        let mut c = ConnectorState::new(1, 1);
+        let mut s = CsState::default();
+        let tx = Assignment::Tx {
+            id: 1,
+            transaction: "tx-1".into(),
+        };
+        install(&mut s, 1, tx, a(16.0));
+        install(&mut s, 2, general(Purpose::TxDefaultProfile), a(10.0));
+        install(
+            &mut s,
+            3,
+            general(Purpose::ChargingStationMaxProfile),
+            a(32.0),
+        );
+        install(
+            &mut s,
+            4,
+            general(Purpose::ChargingStationExternalConstraints),
+            a(20.0),
+        );
+        let mut profiles = std::mem::take(&mut s.profiles);
+        let c = &mut s.connectors[0];
         c.transaction_id = Some("tx-1".to_string());
         c.tx_confirmed = true;
         c.status = "Occupied".to_string();
         c.charging_state = ChargingState::Charging;
-        c.limit = Some(16.0);
-        c.default_limit = Some(10.0);
-        c.max_limit = Some(32.0);
-        c.external_limit = Some(20.0);
         c.total_energy = 12.5;
         c.session_energy = 1.5;
         c.seq_no = 3;
 
-        assert_eq!(c.end_tx().as_deref(), Some("tx-1"));
+        assert_eq!(c.end_tx(&mut profiles).as_deref(), Some("tx-1"));
         assert_eq!(c.transaction_id, None);
         assert!(!c.tx_confirmed);
         assert_eq!(c.status, "Available");
         assert_eq!(c.charging_state, ChargingState::Idle);
-        assert_eq!(c.limit, None);
-        assert_eq!(c.default_limit, Some(10.0));
-        assert_eq!(c.max_limit, Some(32.0));
-        assert_eq!(c.external_limit, Some(20.0));
         assert_eq!(c.total_energy, 12.5);
         assert_eq!(c.session_energy, 1.5);
         assert_eq!(c.seq_no, 3);
-        assert_eq!(c.end_tx(), None);
+        assert_eq!(c.end_tx(&mut profiles), None);
+        let limits = profiles.limits(1, 1, 230.0, 3);
+        assert_eq!(limits.tx, None);
+        assert_eq!(limits.default, Some(a(10.0)));
+        assert_eq!(limits.max, Some(a(32.0)));
+        assert_eq!(limits.external, Some(a(20.0)));
     }
 }
