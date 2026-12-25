@@ -32,13 +32,9 @@ steps:
   workflow:
     image: rust:latest
     commands:
-      - version=$(sed -n 's/^version = "\(.*\)"/\1/p' .ferrule/ferrule.toml)
-      - asset="ferrule_v$${version}_x86_64-unknown-linux-musl.zip"
-      - url="https://github.com/TumbleOwlee/ferrule/releases/download/v$${version}"
-      - curl -fsSLO "$$url/$$asset" -O "$$url/$$asset.sha256sum"
-      - sha256sum -c "$$asset.sha256sum"
-      - mkdir -p "$$HOME/.local/bin" && unzip -qo "$$asset" ferrule -d "$$HOME/.local/bin"
-      - $$HOME/.local/bin/ferrule install --check
+      - curl -fsSL https://mise.run | sh
+      - ~/.local/bin/mise install
+      - ~/.local/bin/mise exec -- ferrule install --check
 
   # Advisories, licenses, and banned/duplicate crates. Policy lives in deny.toml.
   deny:

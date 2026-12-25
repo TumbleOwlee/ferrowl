@@ -128,6 +128,11 @@
 | **OC-E-078** | BootNotification response with interval `0` or none | treated as unset: 30 s heartbeat |
 | **OC-E-079** | Heartbeat interval below 1 s | clamped to 1 s |
 | **OC-E-083** | 1.6 ICCID/IMSI/meter serial/meter type left empty | omitted from `BootNotification` entirely, not sent as an empty string (wire field requires length ≥ 1 when present) |
+| **OC-E-098** | 2.x charging state set while the client is disconnected | the value is kept and nothing is sent. A send attempted while offline fails as any offline send does (OC-R-201) |
+| **OC-E-099** | `C_OCPP` `Set` of `Charging State` with a value other than the five OCPP names | raises the Lua error `cannot set connector field 'Charging State'`, as a value of the wrong type does. The charging state stays unchanged (OC-R-198) |
+| **OC-E-100** | 2.x client with no connector opens the `TransactionEvent` send dialog | the template keeps its fixed `chargingState` `Charging`, because no connector state exists to prefill it from (OC-R-207) |
+| **OC-E-101** | `C_OCPP` raw `TransactionEvent` with a `transactionInfo` override | the override is a scalar (SC-R-042) and replaces the prefilled object, so the send fails as an invalid payload (OC-R-209) |
+| **OC-E-102** | 2.x EVSE with several connectors | the operator's charging state edit, the send dialog prefill and every client-built `TransactionEvent` for any of its connectors use the charging state of the EVSE's first connector, as the status edit and the transaction shortcuts do. A `C_OCPP` `Connector(id):Set` still writes connector `id` (OC-R-198, OC-R-207, OC-R-209) |
 
 ---
 
