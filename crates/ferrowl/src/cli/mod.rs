@@ -84,9 +84,8 @@ pub struct BridgeArgs {
     #[arg(long = "log-file", value_name = "FILE")]
     pub log_file: Option<String>,
 
-    /// Exit with code 2 if a drained log line starts with the `[bridge]` prefix bridge errors are
-    /// logged under. This is plain log-string detection, not a structured error channel, so it
-    /// only catches errors that are actually logged.
+    /// Exit with code 3 if the bridge itself logs a line at level error. Lines of the
+    /// upstream-side server never trip it.
     #[arg(long = "exit-on-error")]
     pub exit_on_error: bool,
 }

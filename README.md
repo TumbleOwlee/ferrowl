@@ -150,8 +150,9 @@ unset `tls.identity.source` there defaults to `ephemeral`, which a client identi
 to restrict which slave ids the bridge answers for — a request for any other unit id is ignored
 entirely, letting another device share the same upstream link.
 
-`--duration`, `--log-file`, and `--exit-on-error` behave the same as in `run` mode; a drained log
-line reporting a genuine relay failure is prefixed `[bridge]`.
+`--duration` and `--log-file` behave the same as in `run` mode. `--exit-on-error` exits with code 3
+when the bridge itself logs an Error line, for example a failed downstream connect. Lines of the
+upstream-side server never trip it.
 
 When the relay ends on an upstream error (for example a lost upstream serial link or a fatal accept error), the bridge logs exactly one Error line `[bridge] upstream ended: <error>` and exits at once, without waiting for `--duration` or Ctrl-C: with code 3 under `--exit-on-error`, otherwise 1. A bind, listen or serial-open failure of the upstream at startup is a setup failure (exit 1).
 
@@ -665,7 +666,7 @@ rather than being silently ignored.
 
 ## Lua Support
 
-As an additional feature, the tool also includes a Lua runtime to execute custom scripts that drive a simulation. For **Modbus** modules scripts are attached to the device config as a global, toggleable list managed from the `:script` dialog (legacy per-register `update` snippets are migrated into it on load); enabled scripts with no trigger run each simulation cycle, while a script with a register trigger runs once per register event instead (see below), interacting with the registers through `C_Register` and able to print to the module log via `C_Log`. For **OCPP** modules — in both the Charging Station (client) and CSMS (server) roles — scripts are attached to the device config and managed from the *Lua Scripts* dialog (the button under the state table); all enabled scripts run about once per second and interact with the OCPP state and actions through `C_OCPP`, and may print to the module log via `C_Log`. Besides the standard Lua libraries, the exposed modules are `C_Time`, `C_Log` and `C_Test` (all module types), `C_Register` (Modbus only), and `C_OCPP` (OCPP only).
+As an additional feature, the tool also includes a Lua runtime to execute custom scripts that drive a simulation. For **Modbus** modules scripts are attached to the device config as a global, toggleable list managed from the `:script` dialog (legacy per-register `update` snippets are migrated into it on load); enabled scripts with no trigger run each simulation cycle, while a script with a register trigger runs once per register event instead (see below), interacting with the registers through `C_Register` and able to print to the module log via `C_Log`. For **OCPP** modules — in both the Charging Station (client) and CSMS (server) roles — scripts are attached to the device config and managed from the *Lua Scripts* dialog (the button under the state table); enabled scripts with no trigger run each simulation cycle (about once per second by default), while a script with an interval trigger runs on its own period (see below). Scripts interact with the OCPP state and actions through `C_OCPP`, and may print to the module log via `C_Log`. Besides the standard Lua libraries, the exposed modules are `C_Time`, `C_Log` and `C_Test` (all module types), `C_Register` (Modbus only), and `C_OCPP` (OCPP only).
 
 Interval triggers (Modbus, OCPP and session scripts):
 
@@ -681,7 +682,7 @@ Modbus register triggers:
 
 ### Session Scripts
 
-Session-level Lua scripts run in their own context with access to every module in the session via the `C_Module` API, allowing cross-module simulation and orchestration. Edited in the `:session` dialog (script list + sim interval pane + live log tail), they are stored in the session file under `[[scripts]]` (array of `{name, code, enabled}`) and `interval` (float seconds, default 1.0). Like module-level scripts, session scripts run if and only if at least one script is enabled — the Lua runtime starts when toggling any script on, stops when disabling all, and restarts (globals reset) on any code edit.
+Session-level Lua scripts run in their own context with access to every module in the session via the `C_Module` API, allowing cross-module simulation and orchestration. Edited in the `:session` dialog (script list + sim interval pane + live log tail), they are stored in the session file under `[[scripts]]` (array of `{name, code, enabled}` with an optional `trigger`) and `interval` (float seconds, default 1.0). Like module-level scripts, session scripts run if and only if at least one script is enabled — the Lua runtime starts when toggling any script on, stops when disabling all, and restarts (globals reset) on any code edit.
 
 All module names in a session are auto-deduplicated on load or rename (duplicates get suffixed like "name (2)"), ensuring `C_Module` can reliably address each one by name.
 

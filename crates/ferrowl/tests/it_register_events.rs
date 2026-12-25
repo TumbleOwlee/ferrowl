@@ -229,7 +229,7 @@ every_write = true
 }
 
 #[test]
-/// SC-R-106, S6 — a register-event queue that overflows writes an Error `[sim]` line naming the
+/// SC-R-106 — a register-event queue that overflows writes an Error `[sim]` line naming the
 /// script, which fails a `--exit-on-error` run with exit 3 long before `--duration`.
 fn it_queue_overflow_fails_a_strict_run() {
     let dir = reserve_temp_dir("ferrowl_it_queue_overflow");

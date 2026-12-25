@@ -12,9 +12,10 @@
 
 use ferrowl_codec::Kind as RegKind;
 use ferrowl_modbus::bridge::{BridgeConfig, BridgeEndpointKind, BridgeEndpointSpec};
-use ferrowl_modbus::{Key, ServerCommand, SlaveKey};
+use ferrowl_modbus::{Key, Level, LogFn, ServerCommand, SlaveKey};
 use ferrowl_store::{CellKind, CellType, Memory, Range};
 use ferrowl_test_support::{reserve_tcp_port, wait_until};
+use ferrowl_util::tls::{CertSource, ServerTlsPolicy};
 use parking_lot::RwLock as MemLock;
 use rust_modbus::{Address, Client as RmClient, FrameTransport, Quantity, RegisterValue, UnitId};
 use std::sync::Arc;
@@ -24,6 +25,20 @@ use tokio::sync::mpsc;
 
 fn sink() -> impl ferrowl_modbus::LogFn + Clone {
     |_level: ferrowl_modbus::Level, _s: String| async move {}
+}
+
+type Lines = Arc<parking_lot::Mutex<Vec<(Level, String)>>>;
+
+fn recording_log() -> (impl LogFn + Clone, Lines) {
+    let lines = Arc::new(parking_lot::Mutex::new(Vec::<(Level, String)>::new()));
+    let sink = lines.clone();
+    let log = move |level: Level, s: String| {
+        let sink = sink.clone();
+        async move {
+            sink.lock().push((level, s));
+        }
+    };
+    (log, lines)
 }
 
 fn tcp_config(port: u16) -> ferrowl_modbus::tcp::Config {
@@ -94,7 +109,7 @@ async fn it_bridge_run_wires_tcp_upstream_tcp_downstream() {
             unit_ids: None,
         },
     };
-    let _bridge = ferrowl_modbus::bridge::run(config, sink())
+    let _bridge = ferrowl_modbus::bridge::run(config, sink(), sink())
         .await
         .expect("bridge failed to start");
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -159,7 +174,7 @@ async fn it_bridge_run_wires_rtu_over_tcp_upstream_rtu_over_tcp_downstream() {
             unit_ids: None,
         },
     };
-    let _bridge = ferrowl_modbus::bridge::run(config, sink())
+    let _bridge = ferrowl_modbus::bridge::run(config, sink(), sink())
         .await
         .expect("bridge failed to start");
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -224,7 +239,7 @@ async fn it_bridge_run_wires_ascii_over_tcp_upstream_ascii_over_tcp_downstream()
             unit_ids: None,
         },
     };
-    let _bridge = ferrowl_modbus::bridge::run(config, sink())
+    let _bridge = ferrowl_modbus::bridge::run(config, sink(), sink())
         .await
         .expect("bridge failed to start");
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -239,4 +254,68 @@ async fn it_bridge_run_wires_ascii_over_tcp_upstream_ascii_over_tcp_downstream()
         .await
         .unwrap();
     assert_eq!(registers, vec![RegisterValue(44)]);
+}
+
+/// BR-R-026 — `bridge::run` hands the downstream link's lines to the relay callback and the
+/// upstream-leg server's lines to the upstream callback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_bridge_run_separates_relay_and_upstream_lines() {
+    let upstream = ferrowl_modbus::tcp::Config {
+        tls: ferrowl_modbus::tcp::ModbusTlsConfig {
+            server: ServerTlsPolicy::Tls {
+                identity: CertSource::Ephemeral {},
+            },
+            ..Default::default()
+        },
+        ..tcp_config(reserve_tcp_port().release())
+    };
+    let config = BridgeConfig {
+        upstream: BridgeEndpointSpec {
+            kind: BridgeEndpointKind::Tcp(upstream),
+            unit_ids: None,
+        },
+        // Nothing listens on the downstream port.
+        downstream: BridgeEndpointSpec {
+            kind: BridgeEndpointKind::Tcp(tcp_config(reserve_tcp_port().release())),
+            unit_ids: None,
+        },
+    };
+    let (relay_log, relay_lines) = recording_log();
+    let (upstream_log, upstream_lines) = recording_log();
+    let bridge = ferrowl_modbus::bridge::run(config, relay_log, upstream_log)
+        .await
+        .expect("bridge failed to start");
+
+    wait_until(
+        "downstream connect failure line",
+        Duration::from_millis(20),
+        Duration::from_secs(10),
+        || {
+            relay_lines
+                .lock()
+                .iter()
+                .any(|(level, l)| *level == Level::Error && l.contains("downstream connect failed"))
+                .then_some(())
+        },
+    )
+    .await;
+
+    let fallback = "ephemeral self-signed certificate";
+    let upstream = upstream_lines.lock().clone();
+    assert!(
+        upstream
+            .iter()
+            .any(|(level, l)| *level == Level::Info && l.contains(fallback)),
+        "{upstream:?}"
+    );
+    assert!(
+        upstream.iter().all(|(level, _)| *level != Level::Error),
+        "{upstream:?}"
+    );
+    let relay = relay_lines.lock().clone();
+    assert!(
+        relay.iter().all(|(_, l)| !l.contains(fallback)),
+        "{relay:?}"
+    );
+    bridge.abort();
 }

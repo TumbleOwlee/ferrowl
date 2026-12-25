@@ -337,8 +337,8 @@ pub fn run_sim(
 /// [`run_sim`] there is no enabled filter and no loop: the script is executed on a fresh context
 /// with the same `C_*` modules, whether or not it is enabled and whether or not a sim is running.
 /// Errors are logged under `[run]`, not `[sim]`, so the log shows a dialog-driven test run apart
-/// from a sim failure (SC-R-049). The thread is detached — a script with
-/// no execution ceiling (SC-R-034) must not be able to block the UI by hanging.
+/// from a sim failure (SC-R-049). The thread is detached, so a slow
+/// script cannot block the UI.
 // Lifted once the module handles (memory, virtual store, registers, status) travel as one bundle.
 #[allow(clippy::too_many_arguments)]
 pub fn run_script_once(

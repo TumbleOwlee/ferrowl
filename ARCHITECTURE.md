@@ -130,8 +130,9 @@ Three concurrent parties touch that store:
    answering incoming requests), or an OCPP connection (CS dialling a CSMS, or a
    CSMS accepting stations). It reads and writes the store.
 2. **The Lua sim thread** — if scripts are configured, it reads and writes the same
-   store through the typed `C_Register` / `C_OCPP` bridge, on a timer. A Modbus
-   script with an interval trigger also runs on its own period, and one with a register trigger also runs when a write reaches a register it
+   store through the typed `C_Register` / `C_OCPP` bridge, on a timer. Any
+   script with an interval trigger runs on its own period instead. A Modbus
+   script with a register trigger runs when a write reaches a register it
    watches, with the event as its argument.
 3. **The UI** — polls the store every redraw tick and renders it as a table.
 

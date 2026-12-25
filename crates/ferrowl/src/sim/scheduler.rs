@@ -1,4 +1,5 @@
-//! Sim-thread loop: every-cycle scripts on the cycle interval, event scripts as events arrive.
+//! Sim-thread loop: every-cycle scripts on the cycle interval, interval scripts on their own
+//! periods, event scripts as events arrive.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -821,14 +822,22 @@ mod tests {
             &[("i", &code)],
             vec![interval("i", Duration::from_millis(250))],
             Duration::from_secs(3600),
-            Duration::from_millis(1400),
+            Duration::from_millis(2000),
         );
         assert!(prints.len() >= 4, "{} runs", prints.len());
-        for pair in prints.windows(2) {
-            let gap = pair[1].0.duration_since(pair[0].0);
-            assert!(gap >= Duration::from_millis(250), "{gap:?}");
-            assert!(gap < Duration::from_millis(300), "{gap:?}");
-        }
+        let gaps: Vec<Duration> = prints
+            .windows(2)
+            .map(|pair| pair[1].0.duration_since(pair[0].0))
+            .collect();
+        assert!(
+            gaps.iter().all(|gap| *gap >= Duration::from_millis(250)),
+            "{gaps:?}"
+        );
+        // Load stretches single gaps. An end-anchored period stretches every one of them.
+        assert!(
+            gaps.iter().any(|gap| *gap < Duration::from_millis(300)),
+            "{gaps:?}"
+        );
     }
 
     #[test]

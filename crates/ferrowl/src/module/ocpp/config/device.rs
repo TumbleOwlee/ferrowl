@@ -136,11 +136,12 @@ pub struct OcppDeviceConfig {
     /// (OC-R-083). `None` falls back to the default (on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect: Option<bool>,
-    /// Lua simulation scripts (run every ~100ms while enabled; client role only).
+    /// Lua simulation scripts of either role. An enabled script runs each sim cycle, or on its
+    /// own period with an interval trigger.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<ScriptDef<OcppTrigger>>,
-    /// Script sim cycle interval in seconds — the period `refresh_all` is called on the sim
-    /// thread. Older device config files without this field load as the default (1.0s).
+    /// Script sim cycle interval in seconds. Older device config files without this field load
+    /// as the default (1.0s).
     #[serde(default = "default_script_interval")]
     pub script_interval: f64,
     /// Live log-file sink base set via `:log <file>`, for this run only; `None` disables file

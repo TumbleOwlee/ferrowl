@@ -41,7 +41,7 @@ pub(crate) fn sanitize_interval_secs(
     } else {
         default_secs
     };
-    std::time::Duration::from_secs_f64(secs)
+    std::time::Duration::try_from_secs_f64(secs).unwrap_or(std::time::Duration::MAX)
 }
 
 /// SC-R-045's floor for a per-module owner's cycle interval and interval-trigger periods: below
@@ -263,6 +263,17 @@ mod tests {
     use super::*;
     use crate::convert::{Converter, FileType};
     use ferrowl_test_support::reserve_temp_dir;
+
+    /// SC-R-101 — a finite period too large for a `Duration` saturates instead of panicking.
+    #[test]
+    fn ut_sanitize_interval_secs_saturates_a_huge_value() {
+        for secs in [1e20, f64::MAX] {
+            assert_eq!(
+                sanitize_interval_secs(secs, 1.0, MIN_SCRIPT_INTERVAL_SECS),
+                std::time::Duration::MAX
+            );
+        }
+    }
 
     #[test]
     /// CS-R-033 — a saved device/session file reloads to an equal value (envelope round-trips).
