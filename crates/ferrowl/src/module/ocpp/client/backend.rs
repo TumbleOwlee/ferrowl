@@ -427,9 +427,19 @@ impl<V: Version> OcppSender<V> {
     }
 
     /// Send a typed Call tagging the recorded request/reply with `scope`, so the client view can
-    /// filter the message log per connector. Returns the response JSON on success. Awaiting this
-    /// never blocks the UI loop because the caller spawns it.
+    /// filter the message log per connector. Returns the response JSON on success.
     pub async fn send_scoped(self, action: V::Action, scope: Scope) -> Result<Value, Error> {
+        self.enqueue(action, scope).await.await
+    }
+
+    /// Adds the request to the view's message log and puts the Call on the command channel without
+    /// waiting for a free place. The returned future awaits the answer and adds it to the message
+    /// log.
+    pub(crate) async fn enqueue(
+        self,
+        action: V::Action,
+        scope: Scope,
+    ) -> impl Future<Output = Result<Value, Error>> + Send + 'static {
         let name = V::action_name(&action).to_string();
         let request = encode_action_or_log::<V>(&action);
         record(
@@ -444,38 +454,42 @@ impl<V: Version> OcppSender<V> {
         .await;
 
         let cmd_tx = self.cmd_tx.read().clone();
-        let result = match &cmd_tx {
-            Some(cmd_tx) => Client::<V>::call_via(cmd_tx, action).await,
-            None => Err(Error::NotRunning),
-        };
-        match result {
-            Ok(response) => {
-                let payload = encode_response_or_log::<V>(&response);
-                record(
-                    &self.messages,
-                    scope,
-                    Dir::In,
-                    &name,
-                    payload.clone(),
-                    Some(true),
-                    String::new(),
-                )
-                .await;
-                Ok(payload)
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                record(
-                    &self.messages,
-                    scope,
-                    Dir::In,
-                    &name,
-                    Value::Null,
-                    Some(false),
-                    msg,
-                )
-                .await;
-                Err(e)
+        let answer = cmd_tx.map(|tx| Client::<V>::call_via(&tx, action));
+        let messages = self.messages;
+        async move {
+            let result = match answer {
+                Some(answer) => answer.await,
+                None => Err(Error::NotRunning),
+            };
+            match result {
+                Ok(response) => {
+                    let payload = encode_response_or_log::<V>(&response);
+                    record(
+                        &messages,
+                        scope,
+                        Dir::In,
+                        &name,
+                        payload.clone(),
+                        Some(true),
+                        String::new(),
+                    )
+                    .await;
+                    Ok(payload)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    record(
+                        &messages,
+                        scope,
+                        Dir::In,
+                        &name,
+                        Value::Null,
+                        Some(false),
+                        msg,
+                    )
+                    .await;
+                    Err(e)
+                }
             }
         }
     }

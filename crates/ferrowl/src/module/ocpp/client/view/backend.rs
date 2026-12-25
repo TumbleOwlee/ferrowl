@@ -85,9 +85,14 @@ impl<V: ClientVersion> ClientView<V> {
 
     /// Drain and send one Lua-enqueued action. The transaction shortcuts map to a TransactionEvent
     /// for the action's connector; state-driven and other actions build their payload then merge.
-    fn dispatch_lua_action(&mut self, scope: Scope, name: &str, overrides: serde_json::Value) {
+    async fn dispatch_lua_action(
+        &mut self,
+        scope: Scope,
+        name: &str,
+        overrides: serde_json::Value,
+    ) {
         if let Some((send_name, payload)) = self.lua_action_payload(scope, name, overrides) {
-            self.send_payload(&send_name, payload, scope, false);
+            self.send_payload(&send_name, payload, scope, false).await;
         }
     }
 
@@ -273,10 +278,11 @@ impl<V: ClientVersion> ClientView<V> {
         self.with_state(|s| V::state_payload(s, name, scope))
     }
 
-    /// Decode + send a (name, payload) at `scope` without blocking the UI loop. A transaction start
+    /// Decode + send a (name, payload) at `scope` without blocking the UI loop. The Call is queued
+    /// before the function returns and a spawned task waits for the answer. A transaction start
     /// mints its id eagerly (carried in the payload, 2.0.1); confirm or roll it back on the response
     /// so auto-MeterValues only fire once the start is acknowledged.
-    fn send_payload(
+    async fn send_payload(
         &mut self,
         name: &str,
         payload: serde_json::Value,
@@ -307,68 +313,71 @@ impl<V: ClientVersion> ClientView<V> {
         let is_tx_end = name == "StopTransaction"
             || (name == "TransactionEvent"
                 && payload.get("eventType").and_then(|v| v.as_str()) == Some("Ended"));
+        let action = match V::decode_call(&name, payload) {
+            Ok(action) => action,
+            Err(e) => {
+                if automatic_boot {
+                    automatic_boot_failed(&state, boot_connection);
+                }
+                log.write()
+                    .await
+                    .write(Level::Error, &format!("{name} invalid payload: {e}"));
+                return;
+            }
+        };
+        let answer = sender.clone().enqueue(action, scope).await;
         tokio::spawn(async move {
-            match V::decode_call(&name, payload) {
-                Ok(action) => match sender.clone().send_scoped(action, scope).await {
-                    Ok(response) => {
-                        with_state_mut(&state, |s| {
-                            V::apply_post_send(s, &name, scope, started_tx.as_deref(), &response);
-                        });
-                        if let Some(connection) = boot_connection {
-                            let accepted = with_state_mut(&state, |s| {
-                                let registration = s.registration_mut();
-                                match BootAnswer::from_response(&response) {
-                                    Some(answer) => {
-                                        registration.answered(connection, answer, Instant::now())
-                                    }
-                                    None => {
-                                        if automatic_boot {
-                                            registration.boot_failed(connection, Instant::now());
-                                        }
-                                        false
-                                    }
+            match answer.await {
+                Ok(response) => {
+                    with_state_mut(&state, |s| {
+                        V::apply_post_send(s, &name, scope, started_tx.as_deref(), &response);
+                    });
+                    if let Some(connection) = boot_connection {
+                        let accepted = with_state_mut(&state, |s| {
+                            let registration = s.registration_mut();
+                            match BootAnswer::from_response(&response) {
+                                Some(answer) => {
+                                    registration.answered(connection, answer, Instant::now())
                                 }
-                            });
-                            if accepted && auto_boot {
-                                crate::module::ocpp::client::backend::send_connector_statuses(
-                                    sender.clone(),
-                                    &state,
-                                )
-                                .await;
+                                None => {
+                                    if automatic_boot {
+                                        registration.boot_failed(connection, Instant::now());
+                                    }
+                                    false
+                                }
                             }
-                        }
-                        if is_tx_start || is_tx_end {
-                            let _ = crate::module::ocpp::client::backend::send_status_notification(
-                                sender, &state, scope,
-                            )
-                            .await;
-                        }
-                    }
-                    Err(e) => {
-                        with_state_mut(&state, |s| {
-                            V::rollback_tx(s, scope, started_tx.as_deref());
                         });
-                        if automatic_boot {
-                            automatic_boot_failed(&state, boot_connection);
-                        }
-                        log.write()
-                            .await
-                            .write(Level::Error, &format!("{name} failed: {e}"));
-                        if is_tx_end {
-                            let _ = crate::module::ocpp::client::backend::send_status_notification(
-                                sender, &state, scope,
+                        if accepted && auto_boot {
+                            crate::module::ocpp::client::backend::send_connector_statuses(
+                                sender.clone(),
+                                &state,
                             )
                             .await;
                         }
                     }
-                },
+                    if is_tx_start || is_tx_end {
+                        let _ = crate::module::ocpp::client::backend::send_status_notification(
+                            sender, &state, scope,
+                        )
+                        .await;
+                    }
+                }
                 Err(e) => {
+                    with_state_mut(&state, |s| {
+                        V::rollback_tx(s, scope, started_tx.as_deref());
+                    });
                     if automatic_boot {
                         automatic_boot_failed(&state, boot_connection);
                     }
                     log.write()
                         .await
-                        .write(Level::Error, &format!("{name} invalid payload: {e}"));
+                        .write(Level::Error, &format!("{name} failed: {e}"));
+                    if is_tx_end {
+                        let _ = crate::module::ocpp::client::backend::send_status_notification(
+                            sender, &state, scope,
+                        )
+                        .await;
+                    }
                 }
             }
         });
@@ -575,14 +584,14 @@ impl<V: ClientVersion> ClientView<V> {
             }
 
             if let Some((name, payload, scope)) = self.deferred.send.take() {
-                self.send_payload(&name, payload, scope, false);
+                self.send_payload(&name, payload, scope, false).await;
             }
 
             // Drain Lua-enqueued actions (each with its scope) and send them.
             let queued: Vec<(Scope, String, serde_json::Value)> =
                 self.runtime.action_queue.lock().drain(..).collect();
             for (scope, name, overrides) in queued {
-                self.dispatch_lua_action(scope, &name, overrides);
+                self.dispatch_lua_action(scope, &name, overrides).await;
             }
 
             let online = self.backend.is_online();
@@ -601,7 +610,8 @@ impl<V: ClientVersion> ClientView<V> {
                 && self.with_state_mut(|s| s.registration_mut().take_due_boot(Instant::now()))
             {
                 let payload = self.state_payload("BootNotification", Scope::CS);
-                self.send_payload("BootNotification", payload, Scope::CS, true);
+                self.send_payload("BootNotification", payload, Scope::CS, true)
+                    .await;
             }
 
             // With the automatic boot on, no Heartbeat or MeterValues goes out by itself before
@@ -620,7 +630,8 @@ impl<V: ClientVersion> ClientView<V> {
                 self.runtime.heartbeat_tick = self.runtime.heartbeat_tick.wrapping_add(1);
                 if self.runtime.heartbeat_tick >= interval_secs as u32 * TICKS_PER_SEC {
                     self.runtime.heartbeat_tick = 0;
-                    self.send_payload("Heartbeat", serde_json::json!({}), Scope::CS, false);
+                    self.send_payload("Heartbeat", serde_json::json!({}), Scope::CS, false)
+                        .await;
                 }
             } else {
                 self.runtime.heartbeat_tick = 0;
@@ -640,7 +651,8 @@ impl<V: ClientVersion> ClientView<V> {
                 if self.runtime.meter_tick.is_multiple_of(50) {
                     for scope in active {
                         let payload = self.state_payload("MeterValues", scope);
-                        self.send_payload("MeterValues", payload, scope, false);
+                        self.send_payload("MeterValues", payload, scope, false)
+                            .await;
                     }
                 }
             }
@@ -2110,7 +2122,8 @@ mod tests {
         .await;
 
         let scope = Scope::evse(1, None);
-        v.dispatch_lua_action(scope, "StartTransaction", serde_json::json!({}));
+        v.dispatch_lua_action(scope, "StartTransaction", serde_json::json!({}))
+            .await;
         ModuleView::refresh(&mut v).await;
 
         tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified())
@@ -2251,7 +2264,8 @@ mod tests {
             Scope::connector(1),
             "StopTransaction",
             serde_json::json!({}),
-        );
+        )
+        .await;
 
         let calls = received(&calls, 2).await;
         assert_eq!(names(&calls), ["StopTransaction", "StatusNotification"]);
@@ -2264,7 +2278,8 @@ mod tests {
             Scope::evse(1, None),
             "StopTransaction",
             serde_json::json!({}),
-        );
+        )
+        .await;
 
         let calls = received(&calls, 2).await;
         assert_eq!(names(&calls), ["TransactionEvent", "StatusNotification"]);
@@ -2295,7 +2310,8 @@ mod tests {
             scope,
             "TransactionEvent",
             serde_json::json!({ "eventType": "Ended" }),
-        );
+        )
+        .await;
 
         let calls = received(&calls, 4).await;
         assert_eq!(
@@ -2603,7 +2619,8 @@ mod tests {
             Scope::evse(1, Some(1)),
             "TransactionEvent",
             serde_json::json!({}),
-        );
+        )
+        .await;
         wait_until_async(
             "the offline send fails",
             std::time::Duration::from_millis(5),
@@ -2785,7 +2802,8 @@ mod tests {
             connect(&mut v).await;
             assert_eq!(registration_label(&v), "None");
 
-            v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}));
+            v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}))
+                .await;
             wait_label(&v, "Rejected").await;
 
             let payload = v.state_payload("BootNotification", Scope::CS);
@@ -2820,9 +2838,8 @@ mod tests {
             .expect("start");
         let (mut client, _) = proxy.accept().await.expect("client dials");
 
-        v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}));
-        // Lets the spawned send park its Call before the dial ends.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}))
+            .await;
         assert!(!v.backend.is_online());
         tokio::spawn(async move {
             let mut server = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -3117,14 +3134,16 @@ mod tests {
             registration_label(v) == "Pending"
         })
         .await;
-        v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}));
+        v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}))
+            .await;
         drive_until_line(&mut v, "BootNotification failed").await;
         assert_eq!(registration_label(&v), "Pending");
         assert!(!boot_due_in(&mut v, 5));
         assert!(boot_due_in(&mut v, 11));
 
         // No boot time is set now, so a refused manual boot must not schedule one.
-        v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}));
+        v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}))
+            .await;
         wait_until_async(
             "the second refusal",
             std::time::Duration::from_millis(5),
@@ -3156,7 +3175,8 @@ mod tests {
         drive_for(&mut v, 50).await;
         assert_eq!(count_calls(&csms, "BootNotification"), 0);
 
-        v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}));
+        v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}))
+            .await;
         drive(&mut v, "the boot is deferred", |v| {
             registration_label(v) == "Pending"
         })
@@ -3346,7 +3366,8 @@ mod tests {
         assert_eq!(count_calls(&csms, "Heartbeat"), 0);
         assert_eq!(count_calls(&csms, "MeterValues"), 0);
 
-        v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}));
+        v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}))
+            .await;
         wait_label(&v, "Accepted").await;
         refresh_times(&mut v, 9).await;
         assert_eq!(v.runtime.heartbeat_tick, 9);
@@ -3405,7 +3426,8 @@ mod tests {
         wait_calls(&csms, "Heartbeat", 1).await;
         assert_eq!(count_calls(&csms, "BootNotification"), 0);
 
-        v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}));
+        v.dispatch_lua_action(Scope::CS, "BootNotification", serde_json::json!({}))
+            .await;
         wait_label(&v, "Accepted").await;
         drive_for(&mut v, 50).await;
         assert_eq!(count_calls(&csms, "StatusNotification"), 0);
@@ -3499,7 +3521,8 @@ mod tests {
                     v.deferred.send = Some(("StopTransaction".into(), by_hand.clone(), scope));
                 }
                 Stop::Script => {
-                    v.dispatch_lua_action(scope, "StopTransaction", by_hand.clone());
+                    v.dispatch_lua_action(scope, "StopTransaction", by_hand.clone())
+                        .await;
                 }
             }
             drive(&mut v, "the stop is reported", |_| {
@@ -3547,5 +3570,76 @@ mod tests {
         )
         .await;
         assert_eq!(count(&lines_of(&v.log).await, line), 1);
+    }
+
+    /// The Calls waiting in the queue. Their replies stay open, so no send ends.
+    fn queued<V: ClientVersion>(
+        rx: &mut tokio::sync::mpsc::Receiver<ferrowl_ocpp::cs::Command<V>>,
+    ) -> (Vec<(String, serde_json::Value)>, Vec<impl Sized>) {
+        let mut calls = Vec::new();
+        let mut replies = Vec::new();
+        while let Ok(command) = rx.try_recv() {
+            if let ferrowl_ocpp::cs::Command::SendActionAwait(action, reply) = command {
+                let name = V::action_name(&action).to_string();
+                let payload = V::encode_action(&action).expect("action encodes");
+                calls.push((name, payload));
+                replies.push(reply);
+            }
+        }
+        (calls, replies)
+    }
+
+    async fn assert_2x_calls_are_queued_in_order<V: ClientVersion>(version: OcppVersion) {
+        let mut v = client_view::<V>(version, 0);
+        let mut rx = v.backend.queue_for_test();
+        for name in ["StartTransaction", "StopTransaction", "StatusNotification"] {
+            v.runtime.action_queue.lock().push_back((
+                Scope::evse(1, Some(1)),
+                name.to_string(),
+                serde_json::json!({}),
+            ));
+        }
+        ModuleView::refresh(&mut v).await;
+
+        let (calls, _replies) = queued::<V>(&mut rx);
+        let sent: Vec<_> = calls
+            .iter()
+            .map(|(name, payload)| (name.as_str(), payload["eventType"].as_str()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("TransactionEvent", Some("Started")),
+                ("TransactionEvent", Some("Ended")),
+                ("StatusNotification", None),
+            ]
+        );
+    }
+
+    /// OC-R-277 — the actions of a script are queued in the order of the calls, and no send waits
+    /// for the answer to the one before it.
+    #[tokio::test]
+    async fn ut_script_actions_are_queued_in_call_order() {
+        let mut v = client_view::<ferrowl_ocpp::V1_6>(OcppVersion::V1_6, 0);
+        let mut rx = v.backend.queue_for_test();
+        for (scope, name) in [
+            (Scope::CS, "Heartbeat"),
+            (Scope::connector(1), "MeterValues"),
+            (Scope::connector(1), "StatusNotification"),
+        ] {
+            v.runtime.action_queue.lock().push_back((
+                scope,
+                name.to_string(),
+                serde_json::json!({}),
+            ));
+        }
+        ModuleView::refresh(&mut v).await;
+
+        let (calls, _replies) = queued::<ferrowl_ocpp::V1_6>(&mut rx);
+        let sent: Vec<_> = calls.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(sent, ["Heartbeat", "MeterValues", "StatusNotification"]);
+
+        assert_2x_calls_are_queued_in_order::<ferrowl_ocpp::V2_0_1>(OcppVersion::V2_0_1).await;
+        assert_2x_calls_are_queued_in_order::<ferrowl_ocpp::V2_1>(OcppVersion::V2_1).await;
     }
 }
