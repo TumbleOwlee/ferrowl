@@ -138,7 +138,7 @@ State split by level, shared between the view, the inbound handler, and the Lua 
 | status | `Status` | the version's connector/EVSE status enum | OC-R-058, OC-R-122, SC-R-085 |
 | charging state (2.x only) | `Charging State` | the OCPP 2.x `ChargingStateEnumType`, default `Idle`, reported in every client-built `TransactionEvent` | OC-R-198, OC-R-199, OC-R-202, OC-R-203, SC-R-085 |
 | RFID tag | `RFID` | id tag this connector presents | OC-R-058, SC-R-085 |
-| transaction | — | 1.6: integer id assigned by the CSMS. 2.x: locally minted string id plus sequence counter and *confirmed* flag | OC-R-058, OC-R-070 |
+| transaction | — | 1.6: integer id assigned by the CSMS. 2.x: locally minted string id plus sequence counter and *confirmed* flag. The id and the counter also feed a script's raw `TransactionEvent` | OC-R-058, OC-R-070, OC-R-270, OC-R-271 |
 | charging limits | `Charge Limit`, `Default Charge Limit`, `Max Charge Limit`; 2.x also `External Charge Limit` | one per charging-profile purpose (transaction, default, maximum, and — 2.x only — external constraints), each with its own rate unit | OC-R-058, SC-R-085 |
 | reservation | `Reserved RFID`, `Reservation ID` | id tag + reservation id of a connector-level reservation | OC-R-058, SC-R-085 |
 

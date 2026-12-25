@@ -422,7 +422,7 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 
 **OC-R-204** — Starting a 2.x transaction, by RFID, operator action or accepted remote start (OC-R-070), leaves the connector's charging state unchanged.
 
-**OC-R-205** — Clearing a 2.x connector's transaction by the stop shortcut, from the operator or a `C_OCPP` script, or by remote stop (OC-R-136) sets its charging state to `Idle`.
+**OC-R-205** — Clearing a 2.x connector's transaction by the stop shortcut, from the operator or a `C_OCPP` script, by a script's raw `TransactionEvent` `Ended` (OC-R-275), or by remote stop (OC-R-136) sets its charging state to `Idle`.
 
 **OC-R-206** — A 2.x `TransactionEvent` with `eventType=Ended` is built after OC-R-205 or OC-R-208 sets the charging state to `Idle`, so it carries `chargingState` `Idle`.
 
@@ -449,6 +449,24 @@ See [`../README.md`](../README.md). Companions: [`api-contract.md`](./api-contra
 **OC-R-217** — A 2.x `TransactionEvent` `Ended` sent under OC-R-210 or OC-R-211 carries the trigger reason `RemoteStop` after a remote stop and `ResetCommand` after a reset.
 
 **OC-R-218** — A transaction-stop message sent under OC-R-210 or OC-R-211 carries no ID token, neither `idTag` in 1.6 nor `idToken` in 2.x.
+
+**OC-R-270** — A `C_OCPP` script's raw `TransactionEvent` for a 2.x connector carries the ID of that connector's running transaction as `transactionInfo.transactionId`.
+
+**OC-R-271** — A `C_OCPP` script's raw `TransactionEvent` for a 2.x connector carries the next sequence number of that connector's running transaction as `seqNo`.
+
+**OC-R-272** — A `C_OCPP` script's raw `TransactionEvent` for a 2.x connector carries the time at which it is built for sending as `timestamp`.
+
+**OC-R-273** — A `C_OCPP` script's raw `TransactionEvent` for a 2.x connector carries that connector's EVSE ID and connector ID in `evse`.
+
+**OC-R-274** — A script's override (SC-R-042) of a top-level scalar field of a 2.x `TransactionEvent` replaces the value the event carries without that override (OC-R-271, OC-R-272, OC-R-278, OC-E-148).
+
+**OC-R-275** — A `C_OCPP` script's raw 2.x `TransactionEvent` with `eventType=Ended` ends the connector's transaction in the client as the stop shortcut does: the transaction and its transaction-scoped `Charge Limit` are cleared (OC-R-072), the status becomes `Available`, the charging state becomes `Idle` (OC-R-205), and a `StatusNotification` follows (OC-R-215).
+
+**OC-R-276** — A `C_OCPP` script's raw `TransactionEvent` for a 2.x connector that has no running transaction when the event is due to be sent is not sent, whatever its `eventType`, and an Error line in the module's log names the connector and the reason (OC-R-180).
+
+**OC-R-277** — The client transmits the actions a `C_OCPP` script calls in the order of the calls, without waiting for the answer to one before it transmits the next.
+
+**OC-R-278** — A `C_OCPP` script's raw 2.x `TransactionEvent` without an `eventType` override carries `eventType` `Updated`.
 
 ---
 

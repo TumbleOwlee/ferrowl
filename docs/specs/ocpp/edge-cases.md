@@ -40,7 +40,7 @@
 | **OC-E-023** | Two replies for one id | first completes and removes the entry; second discarded |
 | **OC-E-024** | Slow or blocking inbound handler | own task; cannot stall the read pump or delay other Calls |
 | **OC-E-025** | Outbound frame channel full (64 pending) | sender waits; never silently dropped |
-| **OC-E-026** | Command channel full (32 pending) | sender waits |
+| **OC-E-026** | Command channel full (32 pending) | sender waits, except that a Call sent through `cs::Client::call_via` fails at once (OC-E-149) |
 
 ### Connection drop
 
@@ -131,8 +131,8 @@
 | **OC-E-098** | 2.x charging state set while the client is disconnected | the value is kept and nothing is sent. A send attempted while offline fails as any offline send does (OC-R-201) |
 | **OC-E-099** | `C_OCPP` `Set` of `Charging State` with a value other than the five OCPP names | raises the Lua error `cannot set connector field 'Charging State'`, as a value of the wrong type does. The charging state stays unchanged (OC-R-198) |
 | **OC-E-100** | 2.x client with no connector opens the `TransactionEvent` send dialog | the template keeps its fixed `chargingState` `Charging`, because no connector state exists to prefill it from (OC-R-207) |
-| **OC-E-101** | `C_OCPP` raw `TransactionEvent` with a `transactionInfo` override | the override is a scalar (SC-R-042) and replaces the prefilled object, so the send fails as an invalid payload (OC-R-209) |
-| **OC-E-102** | 2.x EVSE with several connectors | the operator's charging state edit, the send dialog prefill and every client-built `TransactionEvent` for any of its connectors use the charging state of the EVSE's first connector, as the status edit and the transaction shortcuts do. The `Ended` event after a remote stop or reset, and its `StatusNotification`, use the connector that held the transaction (OC-R-210, OC-R-211, OC-R-215). A `C_OCPP` `Connector(id):Set` still writes connector `id` (OC-R-198, OC-R-207, OC-R-209) |
+| **OC-E-101** | `C_OCPP` raw `TransactionEvent` with a `transactionInfo` or `evse` override | a script can pass only strings, numbers and booleans as overrides (SC-R-042), and such a value replaces the prefilled object, so the send fails as an invalid payload (OC-R-209, OC-R-270, OC-R-273) |
+| **OC-E-102** | 2.x EVSE with several connectors | the operator's charging state edit, the send dialog prefill and every client-built `TransactionEvent` for any of its connectors use the charging state of the EVSE's first connector, as the status edit and the transaction shortcuts do. A script's raw `TransactionEvent` for any of its connectors also uses the first connector's transaction, sequence number and connector ID (OC-R-270, OC-R-271, OC-R-273). The `Ended` event after a remote stop or reset, and its `StatusNotification`, use the connector that held the transaction (OC-R-210, OC-R-211, OC-R-215). A `C_OCPP` `Connector(id):Set` still writes connector `id` (OC-R-198, OC-R-207, OC-R-209) |
 | **OC-E-103** | 2.x `Reset` with type `OnIdle`, or `ImmediateAndResume` in 2.1, during a live transaction | the transaction ends at once and is reported as for type `Immediate`. The client neither waits for the transaction to end nor resumes it, which deviates from OCPP (OC-R-071, OC-R-213). |
 | **OC-E-104** | Reset of a connector without a live transaction | the connector returns to available and sends neither a stop message nor a `StatusNotification`, so the CSMS keeps the last reported status (OC-R-071, OC-R-211, OC-R-215). |
 | **OC-E-105** | Connection drops after a remote stop or reset but before the stop message is sent | the transaction stays cleared, and the message is neither queued nor resent (OC-R-210, OC-R-211). |
@@ -146,6 +146,13 @@
 | **OC-E-113** | 2.x EVSE with several connectors, `BootNotification` answered `Accepted` | each connector gets its own `StatusNotification` with its own connector id and status (OC-R-224) |
 | **OC-E-114** | `StatusNotification` or `MeterValues` sent through `C_OCPP` `Connector(id)` on a 2.x EVSE with several connectors | reports the connector with that connector id, not the EVSE's first connector |
 | **OC-E-115** | While the client is connected, a remote stop, a reset, an operator or a script ends a transaction while the registration status (OC-R-225) is not `Accepted` | the stop message and its `StatusNotification` are transmitted, because only automatic Heartbeat and MeterValues are held back (OC-R-210, OC-R-211, OC-R-215, OC-R-220) |
+| **OC-E-143** | `C_OCPP` raw 2.x `TransactionEvent` with a `seqNo` override | the event carries the override, and the transaction's own count advances as if there were no override (OC-R-271, OC-R-274). |
+| **OC-E-144** | `C_OCPP` raw 2.x `TransactionEvent` whose overrides make the payload invalid | nothing is sent, the transaction's sequence number does not advance, and an `Ended` leaves the transaction running (OC-R-271, OC-R-275). |
+| **OC-E-145** | `C_OCPP` raw 2.x `TransactionEvent` with a valid payload whose send fails, for example while offline | the event uses up its sequence number, and an `Ended` still ends the transaction, as the stop shortcut does (OC-R-271, OC-R-275). |
+| **OC-E-146** | `C_OCPP` raw 2.x `TransactionEvent` with `eventType` `Started` during a running transaction | nothing is sent, the sequence number does not advance, and an Error line in the module's log names the connector and points to `StartTransaction` (OC-R-276). |
+| **OC-E-147** | `C_OCPP` raw 2.x `TransactionEvent` on a connector ID the station does not have | the event uses the first connector of EVSE 1, or the station's first connector when there is no EVSE 1, as the start shortcut does (OC-R-270). |
+| **OC-E-148** | `C_OCPP` raw 2.x `TransactionEvent` without a `triggerReason` override | the event carries `Authorized` in 2.0.1 and `AbnormalCondition` in 2.1, the first value of each version's list (OC-R-274). |
+| **OC-E-149** | More messages at once than the client's queue of 32 unsent messages takes | each message that finds the queue full fails at once and is reported like any other failed send of that message (OC-R-277). |
 
 ---
 
