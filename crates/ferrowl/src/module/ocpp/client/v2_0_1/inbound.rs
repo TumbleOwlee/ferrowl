@@ -5,7 +5,7 @@
 //! of a stop report come from the connector's `meter_value_json`. GetVariables is answered from
 //! the variable store, SetVariables writes it, Reset mutates state, a TriggerMessage sends the
 //! requested messages after its answer, EVSE-scoped Calls are simulated against the connector on
-//! the targeted EVSE, and every other inbound Call is default-accepted (see `UNHANDLED.md`). The
+//! the targeted EVSE, and every other inbound Call is default-accepted (OC-R-064). The
 //! 2.1 twin (`v2_1/inbound.rs`) is a deliberate near-copy — identical decision logic over the 2.1
 //! types.
 

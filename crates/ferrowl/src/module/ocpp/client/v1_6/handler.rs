@@ -3,7 +3,7 @@
 //! simulated against the targeted connector (or charge-point-wide for connectorId 0): ReserveNow /
 //! CancelReservation (matched by reservationId), ChangeAvailability (status), Remote Start/Stop
 //! (transaction), SetChargingProfile / ClearChargingProfile (limit), UnlockConnector. Every other
-//! inbound Call is default-accepted (see `UNHANDLED.md`). Each inbound Call and our reply are recorded.
+//! inbound Call is default-accepted (OC-R-064). Each inbound Call and our reply are recorded.
 //! A Remote Stop or Reset also reports each transaction it ends to the CSMS.
 //! A `TriggerMessage` sends the requested messages after its answer.
 
